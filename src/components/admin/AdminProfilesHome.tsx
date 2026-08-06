@@ -157,30 +157,30 @@ const AdminProfilesHome: React.FC = () => {
   return (
     <div className="admin-profiles-home min-h-screen bg-[#f5f5f3] text-gray-950">
       <header className="sticky top-0 z-20 flex h-20 items-center justify-between border-b border-gray-200 bg-white/95 px-5 backdrop-blur sm:px-8">
-        <div>
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
             <p className="text-xs font-black uppercase tracking-[0.18em] text-[#ff5f35]">LinkZip</p>
             <PrivateBetaBadge language={state.language} compact />
           </div>
           <h1 className="text-xl font-black tracking-tight sm:text-2xl">{isKo ? '내 프로필' : 'My profiles'}</h1>
         </div>
-        <button type="button" onClick={() => navigate('/admin/bug-report', { state: { sourceUrl: window.location.href } })} className="flex h-12 cursor-pointer items-center gap-2 rounded-full border-2 border-[#171714] bg-[#ffcf4a] px-5 text-sm font-black text-[#171714] shadow-[4px_4px_0_#171714] transition hover:-translate-y-0.5 hover:bg-[#d9ff67] sm:h-13 sm:px-6 sm:text-base">
-          <Bug className="h-5 w-5" /> 오류 제보
+        <button type="button" onClick={() => navigate('/admin/bug-report', { state: { sourceUrl: window.location.href } })} className="flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-2 border-[#171714] bg-[#ffcf4a] px-4 text-xs font-black text-[#171714] shadow-[4px_4px_0_#171714] outline-none transition hover:-translate-y-0.5 hover:bg-[#d9ff67] focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2 sm:h-13 sm:gap-2 sm:px-6 sm:text-base">
+          <Bug aria-hidden="true" className="h-4 w-4 sm:h-5 sm:w-5" /> 오류 제보
         </button>
       </header>
 
-      <main className="mx-auto flex min-h-[calc(100vh-5rem)] w-full max-w-5xl flex-col justify-center px-4 py-10 sm:px-8">
-        <div className="mb-7 flex items-end justify-between gap-4">
-          <div>
-            <h2 className="text-3xl font-black tracking-[-0.04em] sm:text-5xl">{isKo ? '링크집을 관리하세요' : 'Manage your LinkZips'}</h2>
-            <p className="mt-2 text-sm font-medium text-gray-500">{isKo ? '프로필마다 링크와 디자인을 독립적으로 설정할 수 있습니다.' : 'Give every profile its own links and design.'}</p>
+      <main className="mx-auto flex w-full max-w-5xl flex-col px-4 py-6 sm:min-h-[calc(100vh-5rem)] sm:justify-center sm:px-8 sm:py-10">
+        <div className="mb-6 flex flex-col gap-4 sm:mb-7 sm:flex-row sm:items-end sm:justify-between">
+          <div className="min-w-0">
+            <h2 className="text-3xl font-black tracking-[-0.04em] break-keep sm:text-5xl">{isKo ? '링크집을 관리하세요' : 'Manage your LinkZips'}</h2>
+            <p className="mt-2 text-sm font-medium text-gray-500 break-keep">{isKo ? '프로필마다 링크와 디자인을 독립적으로 설정할 수 있습니다.' : 'Give every profile its own links and design.'}</p>
           </div>
-          <button type="button" onClick={() => { setError(''); if (workspaces.length >= maxProfiles) showProfileUpgrade(); else setIsCreateOpen(true); }} className="flex shrink-0 items-center gap-2 rounded-full bg-black px-5 py-3 text-sm font-black text-white transition hover:-translate-y-0.5 hover:bg-gray-800 cursor-pointer">
-            <Plus className="h-5 w-5" /> {isKo ? '프로필 추가' : 'Add profile'}
+          <button type="button" onClick={() => { setError(''); if (workspaces.length >= maxProfiles) showProfileUpgrade(); else setIsCreateOpen(true); }} className="flex min-h-11 w-full shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full bg-black px-5 py-3.5 text-sm font-black text-white outline-none transition hover:-translate-y-0.5 hover:bg-gray-800 focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2 sm:w-auto sm:py-3">
+            <Plus aria-hidden="true" className="h-5 w-5" /> {isKo ? '프로필 추가' : 'Add profile'}
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 sm:gap-5">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-5">
           {workspaces.map((workspace, workspaceIndex) => {
             const isOverPlanLimit = workspaceIndex >= maxProfiles;
             return (
@@ -195,14 +195,14 @@ const AdminProfilesHome: React.FC = () => {
                 type="button"
                 onClick={(event) => void handleDelete(event, workspace)}
                 disabled={deletingProfileId !== null}
-                className="absolute right-3 top-3 z-20 flex h-11 w-11 items-center justify-center rounded-full border border-white/70 bg-white/90 text-gray-500 shadow-md backdrop-blur transition hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-60"
+                className="absolute right-3 top-3 z-20 flex h-11 w-11 items-center justify-center rounded-full border border-white/70 bg-white/90 text-gray-500 shadow-md outline-none backdrop-blur transition hover:bg-red-50 hover:text-red-600 focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
                 aria-label={isKo ? `${workspace.profile.name || workspace.profile.username} 프로필 삭제` : `Delete ${workspace.profile.name || workspace.profile.username}`}
               >
-                <Trash2 className="h-4 w-4" />
+                <Trash2 aria-hidden="true" className="h-4 w-4" />
               </button>
               <div className="pointer-events-none block w-full text-left" aria-hidden="true">
-                <div className="admin-profile-card-preview relative h-52 overflow-hidden sm:h-80" style={{ background: profilePreviewBackdrop(workspace) }}>
-                  <div className="admin-profile-card-scale" aria-hidden="true">
+                <div className="admin-profile-card-preview relative h-64 overflow-hidden sm:h-80" style={{ background: profilePreviewBackdrop(workspace) }}>
+                  <div className="admin-profile-card-scale" aria-hidden="true" inert>
                     <LinkTreePreview profile={workspace.profile} templateType={workspace.templateType} templateValue={workspace.templateValue} socialLinks={workspace.socialLinks} customLinks={workspace.customLinks} design={workspace.design} />
                   </div>
                   <div className="absolute inset-0 bg-gradient-to-t from-black/16 to-transparent opacity-0 transition group-hover:opacity-100" />
@@ -226,14 +226,14 @@ const AdminProfilesHome: React.FC = () => {
 
       {isCreateOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-[28px] bg-white p-6 shadow-2xl">
+          <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-[28px] bg-white p-6 shadow-2xl">
             <div className="mb-6 flex items-center justify-between">
               <div><h2 className="text-xl font-black">{isKo ? '새 프로필 만들기' : 'Create profile'}</h2><p className="mt-1 text-xs text-gray-500">{isKo ? '링크와 디자인이 독립된 새 링크집입니다.' : 'A separate LinkZip with its own links and design.'}</p></div>
-              <button type="button" onClick={() => setIsCreateOpen(false)} className="admin-home-icon"><X /></button>
+              <button type="button" onClick={() => setIsCreateOpen(false)} className="admin-home-icon" aria-label={isKo ? '새 프로필 창 닫기' : 'Close create profile dialog'}><X aria-hidden="true" /></button>
             </div>
             <div className="space-y-4">
-              <label className="block text-xs font-black text-gray-600">{isKo ? '프로필 이름' : 'Profile name'}<input autoFocus value={name} onChange={(event) => setName(event.target.value)} className="mt-2 w-full rounded-2xl border border-gray-200 px-4 py-3 text-sm outline-none focus:border-black" placeholder={isKo ? '예: 싸리의 작업실' : 'e.g. My studio'} /></label>
-              <label className="block text-xs font-black text-gray-600">{isKo ? '프로필 주소' : 'Username'}<div className="mt-2 flex items-center rounded-2xl border border-gray-200 px-4 focus-within:border-black"><span className="text-sm text-gray-400">linkzip.kr/</span><input value={username} onChange={(event) => setUsername(event.target.value)} className="min-w-0 flex-1 py-3 text-sm outline-none" placeholder="username" /></div></label>
+              <label className="block text-xs font-black text-gray-600">{isKo ? '프로필 이름' : 'Profile name'}<input autoFocus value={name} onChange={(event) => setName(event.target.value)} className="mt-2 w-full rounded-2xl border border-gray-200 px-4 py-3 text-base outline-none focus:border-black sm:text-sm" placeholder={isKo ? '예: 싸리의 작업실' : 'e.g. My studio'} /></label>
+              <label className="block text-xs font-black text-gray-600">{isKo ? '프로필 주소' : 'Username'}<div className="mt-2 flex items-center rounded-2xl border border-gray-200 px-4 focus-within:border-black"><span className="text-sm text-gray-400">linkzip.kr/</span><input value={username} onChange={(event) => setUsername(event.target.value)} className="min-w-0 flex-1 py-3 text-base outline-none sm:text-sm" placeholder="username" /></div></label>
               {error && <p className="text-xs font-bold text-red-600">{error}</p>}
               <button type="button" onClick={handleCreate} className="w-full rounded-full bg-black py-3.5 text-sm font-black text-white hover:bg-gray-800 cursor-pointer">{isKo ? '만들고 편집하기' : 'Create and edit'}</button>
             </div>

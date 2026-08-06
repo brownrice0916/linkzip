@@ -107,6 +107,12 @@
   }
 }
 
+@media (max-width: 639px) {
+  .landing-header-logo-text {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -283,8 +289,8 @@
 /* Multi-profile admin home */
 .admin-home-icon {
   display: inline-flex;
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   align-items: center;
   justify-content: center;
   border-radius: 999px;
@@ -292,6 +298,11 @@
   color: #111827;
   cursor: pointer;
   transition: transform 160ms ease, background-color 160ms ease;
+}
+
+.admin-home-icon:focus-visible {
+  outline: 2px solid #ff5f35;
+  outline-offset: 2px;
 }
 
 .admin-home-icon:hover {
@@ -331,7 +342,7 @@
 @media (max-width: 640px) {
   .admin-profile-card-preview .admin-profile-card-scale {
     top: 12px;
-    transform: translateX(-50%) scale(0.36);
+    transform: translateX(-50%) scale(0.62);
   }
 }
 

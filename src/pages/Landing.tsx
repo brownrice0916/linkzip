@@ -704,15 +704,15 @@ const Landing = ({ authMode }: LandingProps) => {
 
   return (
     <div className="min-h-screen overflow-hidden bg-[#f4f1e8] font-sans text-[#171714] selection:bg-[#ff6b35]/25">
-      <nav className="relative z-10 mx-auto flex max-w-[1440px] items-center justify-between px-5 py-5 sm:px-8 lg:px-12">
-        <div className="flex items-center gap-2.5">
+      <nav className="relative z-10 mx-auto flex max-w-[1440px] items-center justify-between gap-2 px-4 py-5 sm:px-8 lg:px-12">
+        <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
           <button
             type="button"
             onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
             className="cursor-pointer rounded-lg"
             aria-label="LinkZip 홈 상단으로 이동"
           >
-            <LinkZipLogo markClassName="h-11 w-11 rotate-[-3deg]" />
+            <LinkZipLogo markClassName="h-11 w-11 rotate-[-3deg]" textClassName="landing-header-logo-text" />
           </button>
           <PrivateBetaBadge compact />
         </div>
@@ -724,20 +724,20 @@ const Landing = ({ authMode }: LandingProps) => {
           <a href="#faq" className="cursor-pointer transition hover:text-[#171714]">FAQ</a>
         </div>
         
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-3">
           {!user && (
             <>
               <button
                 type="button"
                 onClick={() => navigate('/login')}
-                className="cursor-pointer rounded-full border border-[#171714] bg-[#fffdf8] px-3.5 py-2 text-xs font-black text-[#171714] transition hover:-translate-y-0.5 hover:bg-white sm:px-4 sm:text-sm"
+                className="flex min-h-11 cursor-pointer items-center whitespace-nowrap rounded-full border border-[#171714] bg-[#fffdf8] px-3 py-2 text-xs font-black text-[#171714] outline-none transition hover:-translate-y-0.5 hover:bg-white focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2 sm:px-4 sm:text-sm"
               >
                 로그인
               </button>
               <button
                 type="button"
                 onClick={handlePrimaryAction}
-                className="cursor-pointer rounded-full border border-[#171714] bg-[#171714] px-3.5 py-2 text-xs font-black text-white transition hover:-translate-y-0.5 hover:bg-black sm:px-4 sm:text-sm"
+                className="flex min-h-11 cursor-pointer items-center whitespace-nowrap rounded-full border border-[#171714] bg-[#171714] px-3 py-2 text-xs font-black text-white outline-none transition hover:-translate-y-0.5 hover:bg-black focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2 sm:px-4 sm:text-sm"
               >
                 회원가입
               </button>

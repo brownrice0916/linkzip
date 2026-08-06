@@ -18,12 +18,6 @@ import { LOGIN_INTENT_SESSION_KEY, parkAuthError } from "./constants/authFlow";
 
 const Landing = lazy(() => import("./pages/Landing"));
 const OnboardingFlow = lazy(() => import("./pages/onboarding/OnboardingFlow"));
-const OnboardingSurvey = lazy(() => import("./pages/onboarding/OnboardingSurvey"));
-const LayoutRecommendation = lazy(() => import("./pages/onboarding/LayoutRecommendation"));
-const TemplateSelection = lazy(() => import("./pages/onboarding/TemplateSelection"));
-const SNSSelection = lazy(() => import("./pages/onboarding/SNSSelection"));
-const LinkSetup = lazy(() => import("./pages/onboarding/LinkSetup"));
-const ProfileSetup = lazy(() => import("./pages/onboarding/ProfileSetup"));
 const Admin = lazy(() => import("./pages/Admin"));
 const PublicProfile = lazy(() => import("./pages/PublicProfile"));
 const StoreComingSoon = lazy(() => import("./pages/StoreComingSoon"));
@@ -326,7 +320,10 @@ function App() {
       }
 
       setLoading(false);
-    });
+    };
+    const unsubscribe = isE2ERuntime
+      ? subscribeE2EAuthState(handleAuthStateChange)
+      : onAuthStateChanged(auth, handleAuthStateChange);
     return () => unsubscribe();
   }, [setUser, loadData, isPublicProfileRoute]);
 

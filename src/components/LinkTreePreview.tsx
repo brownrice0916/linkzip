@@ -2322,7 +2322,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   textClass
                 )}
               >
-                No links added yet.
+                아직 등록된 링크가 없습니다.
               </div>
             )}
           </div>
