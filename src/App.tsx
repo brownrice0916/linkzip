@@ -1,6 +1,6 @@
 import React, { lazy, Suspense, useEffect, useState } from "react";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
-import { deleteUser, onAuthStateChanged, signOut } from "firebase/auth";
+import { deleteUser, onAuthStateChanged, signOut, type User } from "firebase/auth";
 import { auth, EMAIL_SIGNUP_PENDING_KEY } from "./lib/firebase";
 import { useStore } from "./store/useStore";
 import { getUserByUid, saveUserData } from "./services/userService";
@@ -15,6 +15,8 @@ import {
   redeemBetaInvite,
 } from "./services/betaAccessService";
 import { LOGIN_INTENT_SESSION_KEY, parkAuthError } from "./constants/authFlow";
+import { STOREFRONT_AVAILABLE } from "./config/featureFlags";
+import { isE2ERuntime, subscribeE2EAuthState } from "./lib/e2eRuntime";
 
 const Landing = lazy(() => import("./pages/Landing"));
 const OnboardingFlow = lazy(() => import("./pages/onboarding/OnboardingFlow"));
@@ -95,7 +97,7 @@ function App() {
       setLoading(false);
       return;
     }
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+    const handleAuthStateChange = async (user: User | null) => {
       // Keep the current route hidden until the next account has been resolved.
       // This prevents the previous member's workspace from flashing during
       // social-login returns, logout, and account switches.
@@ -348,54 +350,16 @@ function App() {
             </ProtectedRoute>
           }
         />
-        <Route
-          path="/onboarding/survey"
-          element={
-            <ProtectedRoute>
-              <OnboardingSurvey />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/onboarding/layout"
-          element={
-            <ProtectedRoute>
-              <LayoutRecommendation />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/onboarding/template"
-          element={
-            <ProtectedRoute>
-              <TemplateSelection />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/onboarding/sns"
-          element={
-            <ProtectedRoute>
-              <SNSSelection />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/onboarding/links"
-          element={
-            <ProtectedRoute>
-              <LinkSetup />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/onboarding/profile"
-          element={
-            <ProtectedRoute>
-              <ProfileSetup />
-            </ProtectedRoute>
-          }
-        />
+        {[
+          '/onboarding/survey',
+          '/onboarding/layout',
+          '/onboarding/template',
+          '/onboarding/sns',
+          '/onboarding/links',
+          '/onboarding/profile',
+        ].map((legacyPath) => (
+          <Route key={legacyPath} path={legacyPath} element={<Navigate to="/onboarding" replace />} />
+        ))}
 
         {/* Admin Dashboard */}
         <Route

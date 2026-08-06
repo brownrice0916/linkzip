@@ -7,9 +7,11 @@ import {
   type PaymentOrderResult,
   type PublicOrderLookupResult,
 } from '../services/commerceService';
-import { requestTossPayment } from '../services/tossPaymentService';
+import { isTossPaymentAvailable, requestTossPayment } from '../services/tossPaymentService';
 import { openKakaoPostcode } from '../lib/kakaoPostcode';
 import BankTransferInstructions from './BankTransferInstructions';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { resolveCheckoutProductIndex } from '../domain/salesCheckout';
 
 interface SalesVisitorModalProps {
   isOpen: boolean;
@@ -18,13 +20,15 @@ interface SalesVisitorModalProps {
   profile: UserProfile;
   ownerUid?: string;
   initialProductId?: string;
-  beforeCreateOrder?: () => Promise<boolean>;
+  beforeCreateOrder?: () => Promise<'ready' | 'cancelled' | 'failed'>;
+  isBlockAvailable?: boolean;
 }
 
 const paymentLabel: Record<PublicOrderLookupResult['status'], string> = { pending: '결제 대기', paid: '결제 완료', cancelled: '주문 취소' };
 const fulfillmentLabel: Record<PublicOrderLookupResult['fulfillmentStatus'], string> = { payment_pending: '결제 대기', preparing: '상품 준비 중', shipping: '배송 중', delivered: '배송 완료' };
 
-export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, onClose, block, profile, ownerUid, initialProductId, beforeCreateOrder }) => {
+export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, onClose, block, profile, ownerUid, initialProductId, beforeCreateOrder, isBlockAvailable = true }) => {
+  const tossPaymentAvailable = isTossPaymentAvailable();
   const config = block.salesConfig || { mainText: block.title || '실물 상품 판매', description: '상품 설명을 확인해주세요.', products: [] };
   const isPhysical = config.salesType !== 'digital_file';
   const [view, setView] = useState<'detail' | 'checkout' | 'lookup'>('detail');
@@ -33,6 +37,7 @@ export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, on
   const [quantity, setQuantity] = useState(1);
   const [paymentProvider, setPaymentProvider] = useState<'toss' | 'bank_transfer'>('bank_transfer');
   const [submitting, setSubmitting] = useState(false);
+  const [preparingCheckout, setPreparingCheckout] = useState(false);
   const [buyerName, setBuyerName] = useState('');
   const [buyerContact, setBuyerContact] = useState('');
   const [buyerEmail, setBuyerEmail] = useState('');
@@ -45,19 +50,37 @@ export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, on
   const [lookupContact, setLookupContact] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupResults, setLookupResults] = useState<PublicOrderLookupResult[] | null>(null);
+  const [purchaseError, setPurchaseError] = useState<{ message: string; field?: string } | null>(null);
+  const [lookupError, setLookupError] = useState('');
   const [bankOrder, setBankOrder] = useState<PaymentOrderResult | null>(null);
   const detailAddressRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const checkoutRequestRef = useRef(0);
+  const checkoutPendingRef = useRef(false);
+  const initializedBlockIdRef = useRef<string | null>(null);
+  const latestBlockRef = useRef(block);
+  const isBlockAvailableRef = useRef(isBlockAvailable);
+  latestBlockRef.current = block;
+  isBlockAvailableRef.current = isBlockAvailable;
+  useModalFocusTrap(isOpen, dialogRef, onClose);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || initializedBlockIdRef.current === block.id) return;
+    initializedBlockIdRef.current = block.id;
     const requestedIndex = config.products?.findIndex((product) => product.id === initialProductId) ?? -1;
     setSelectedProductIndex(requestedIndex >= 0 ? requestedIndex : 0);
     setView('detail');
     setDetailTab('info');
     setQuantity(1);
     setLookupResults(null);
+    setPurchaseError(null);
+    setLookupError('');
     setBankOrder(null);
   }, [isOpen, block.id, config.products, initialProductId]);
+
+  useEffect(() => () => {
+    checkoutRequestRef.current += 1;
+  }, []);
 
   const activeProduct = config.products?.[selectedProductIndex] || { id: 'prod-1', name: config.mainText || '상품', price: 50000, fileName: 'digital_content.pdf' };
   const unitPrice = activeProduct.discountPrice ?? activeProduct.price;
@@ -65,6 +88,49 @@ export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, on
   const productAmount = unitPrice * quantity;
   const totalAmount = productAmount + shippingFee;
   const maxQuantity = Math.max(1, Math.min(activeProduct.stock || 10, 10));
+
+  const closeModal = () => {
+    checkoutRequestRef.current += 1;
+    checkoutPendingRef.current = false;
+    setPreparingCheckout(false);
+    onClose();
+  };
+
+  const handleStartCheckout = async () => {
+    if (checkoutPendingRef.current) return;
+    checkoutPendingRef.current = true;
+    const requestId = checkoutRequestRef.current + 1;
+    checkoutRequestRef.current = requestId;
+    const requestedProductId = activeProduct.id;
+    setPreparingCheckout(true);
+    setPurchaseError(null);
+    try {
+      const preparationResult = beforeCreateOrder ? await beforeCreateOrder() : 'ready';
+      if (preparationResult === 'cancelled') return;
+      if (preparationResult === 'failed') {
+        throw new Error('변경사항을 저장하지 못했습니다. 다시 시도해주세요.');
+      }
+      if (checkoutRequestRef.current !== requestId) return;
+      if (!isBlockAvailableRef.current) {
+        throw new Error('저장 후 선택한 상품을 확인할 수 없습니다. 상품 공개 상태를 확인해주세요.');
+      }
+      const latestBlock = latestBlockRef.current;
+      const latestProductIndex = resolveCheckoutProductIndex(latestBlock, requestedProductId);
+      if (latestProductIndex < 0) {
+        throw new Error('저장 후 선택한 상품을 확인할 수 없습니다. 상품 공개 상태를 확인해주세요.');
+      }
+      setSelectedProductIndex(latestProductIndex);
+      setView('checkout');
+    } catch (error) {
+      if (checkoutRequestRef.current !== requestId) return;
+      setPurchaseError({ message: error instanceof Error ? error.message : '변경사항을 저장하지 못했습니다. 다시 시도해주세요.' });
+    } finally {
+      if (checkoutRequestRef.current === requestId) {
+        checkoutPendingRef.current = false;
+        setPreparingCheckout(false);
+      }
+    }
+  };
 
   const handleAddressSearch = async () => {
     try {
@@ -88,7 +154,7 @@ export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, on
     if (!ownerUid) return alert('판매자 정보를 확인할 수 없습니다.');
     try {
       setSubmitting(true);
-      if (beforeCreateOrder && !(await beforeCreateOrder())) throw new Error('상품 변경사항을 저장하지 못했습니다.');
+      setPurchaseError(null);
       const result = await createSalesOrder(ownerUid, {
         blockId: block.id,
         targetUsername: profile.username,
@@ -150,9 +216,9 @@ export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, on
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 font-sans backdrop-blur-sm">
       <div className="min-h-full p-0 sm:flex sm:items-center sm:justify-center sm:p-5">
-        <section role="dialog" aria-modal="true" aria-label={`${activeProduct.name} 구매`} className="relative min-h-screen w-full bg-white sm:min-h-0 sm:max-w-5xl sm:overflow-hidden sm:rounded-[2rem] sm:border sm:border-gray-200 sm:shadow-2xl">
+        <section ref={dialogRef} role="dialog" aria-modal="true" aria-label={`${activeProduct.name} 구매`} tabIndex={-1} className="relative min-h-screen w-full bg-white sm:min-h-0 sm:max-w-5xl sm:overflow-hidden sm:rounded-[2rem] sm:border sm:border-gray-200 sm:shadow-2xl">
           <header className="sticky top-0 z-20 flex h-16 items-center justify-between border-b border-gray-100 bg-white/95 px-4 backdrop-blur-xl sm:px-6">
-            <button type="button" onClick={() => view === 'detail' ? onClose() : setView('detail')} className="flex cursor-pointer items-center gap-2 rounded-full p-2 text-sm font-black hover:bg-gray-100" aria-label="뒤로 가기">{view === 'detail' ? <X className="h-5 w-5" /> : <ArrowLeft className="h-5 w-5" />}<span className="hidden sm:inline">{view === 'detail' ? '닫기' : '상품으로'}</span></button>
+            <button type="button" onClick={() => view === 'detail' ? closeModal() : setView('detail')} className="flex cursor-pointer items-center gap-2 rounded-full p-2 text-sm font-black hover:bg-gray-100" aria-label="뒤로 가기">{view === 'detail' ? <X className="h-5 w-5" /> : <ArrowLeft className="h-5 w-5" />}<span className="hidden sm:inline">{view === 'detail' ? '닫기' : '상품으로'}</span></button>
             <strong className="text-sm font-black">{view === 'checkout' ? '주문·결제' : view === 'lookup' ? '주문 조회' : '상품 정보'}</strong>
             <button type="button" onClick={() => setView('lookup')} className="cursor-pointer rounded-full px-3 py-2 text-xs font-black hover:bg-gray-100">주문조회</button>
           </header>
@@ -173,7 +239,8 @@ export const SalesVisitorModal: React.FC<SalesVisitorModalProps> = ({ isOpen, on
                 <div className="mt-8 flex border-b border-gray-200">{([['info', '상품 정보'], ['reviews', '후기 (0)'], ['seller', '판매자 정보']] as const).map(([key, label]) => <button key={key} type="button" onClick={() => setDetailTab(key)} className={`flex-1 cursor-pointer border-b-2 px-1 py-3 text-xs font-black ${detailTab === key ? 'border-black text-black' : 'border-transparent text-gray-400'}`}>{label}</button>)}</div>
                 <div className="min-h-28 py-5 text-sm font-semibold leading-7 text-gray-600">{detailTab === 'info' ? (config.description || activeProduct.orderNote || '상품 설명이 아직 등록되지 않았어요.') : detailTab === 'reviews' ? '아직 작성된 후기가 없어요.' : <><strong className="text-black">{profile.name || profile.username}</strong><br />LinkZip에서 판매하는 상품입니다.</>}</div>
               </div>
-              <button type="button" onClick={() => setView('checkout')} className="w-full cursor-pointer rounded-2xl bg-black py-4 text-base font-black text-white transition hover:bg-gray-800">{totalAmount.toLocaleString()}원 구매하기</button>
+              {purchaseError && <p id="sales-checkout-preparation-error" role="alert" aria-live="assertive" className="mb-3 rounded-2xl bg-red-50 px-4 py-3 text-xs font-bold text-red-600">{purchaseError.message}</p>}
+              <button type="button" onClick={() => void handleStartCheckout()} disabled={preparingCheckout} aria-busy={preparingCheckout} aria-describedby={purchaseError ? 'sales-checkout-preparation-error' : undefined} className="w-full cursor-pointer rounded-2xl bg-black py-4 text-base font-black text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50">{preparingCheckout ? '변경사항을 저장하고 있어요' : `${totalAmount.toLocaleString()}원 구매하기`}</button>
             </div>
           </div> : bankOrder?.bankTransfer ? <div className="mx-auto max-w-xl p-5 sm:p-8"><BankTransferInstructions orderNumber={bankOrder.orderNumber} amount={bankOrder.amount} instructions={bankOrder.bankTransfer} buyerContact={buyerContact} onDone={() => setView('lookup')} /></div> : <div className="mx-auto max-w-2xl p-5 pb-10 sm:p-8">
             <div className="rounded-3xl bg-[#f6f4ee] p-4"><div className="flex items-center justify-between gap-3"><div className="flex min-w-0 items-center gap-3">{image ? <img src={image} alt="" className="h-16 w-16 rounded-2xl object-cover" /> : <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white"><Package className="h-5 w-5" /></div>}<div className="min-w-0"><p className="truncate text-sm font-black">{activeProduct.name}</p><p className="mt-1 text-xs font-semibold text-gray-500">수량 {quantity}개</p></div></div><strong className="shrink-0 text-sm">{totalAmount.toLocaleString()}원</strong></div></div>

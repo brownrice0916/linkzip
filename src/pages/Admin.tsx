@@ -33,7 +33,8 @@ import { deleteOwnedProfileImage } from "../services/storageService";
 import AdminProfilesHome from "../components/admin/AdminProfilesHome";
 import { entitlementsForPlan, isAdvancedProfileLayout, isAdvancedTheme } from "../domain/membershipPlans";
 import { isPremiumDesignFont } from "../domain/designFonts";
-import { requestUpgradePrompt } from "../components/UpgradePromptHost";
+import PanelUpgradePromptHost, { requestPanelUpgradePrompt } from "../components/PanelUpgradePrompt";
+import { confirmInPage } from "../utils/confirmInPage";
 
 const LinksEditor = lazy(() => import("../components/admin/LinksEditor"));
 const ProfileEditor = lazy(() => import("../components/admin/ProfileEditor"));
@@ -72,7 +73,7 @@ const Admin = () => {
   const [copied, setCopied] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
-  const [isSaveToastVisible, setIsSaveToastVisible] = useState(false);
+  const [isSaveConfirmationVisible, setIsSaveConfirmationVisible] = useState(false);
   const [isMobileEditorOpen, setIsMobileEditorOpen] = useState(true);
   const [activeAppearanceView, setActiveAppearanceView] = useState<'main' | 'theme' | 'buttons' | 'colors' | 'stickers'>('main');
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
@@ -80,7 +81,9 @@ const Admin = () => {
   const sheetPointerStartY = useRef<number | null>(null);
   const sheetDragOffsetRef = useRef(0);
   const contentRevisionRef = useRef(0);
-  const saveToastTimerRef = useRef<number | null>(null);
+  const saveConfirmationTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const handleManualSaveRef = useRef<(showSuccessToast?: boolean) => Promise<boolean>>(async () => false);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const mobileAccountMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -89,8 +92,8 @@ const Admin = () => {
   }, [state.language, state.setLanguage]);
 
   useEffect(() => () => {
-    if (saveToastTimerRef.current !== null) {
-      window.clearTimeout(saveToastTimerRef.current);
+    if (saveConfirmationTimerRef.current !== null) {
+      window.clearTimeout(saveConfirmationTimerRef.current);
     }
   }, []);
 
@@ -220,45 +223,55 @@ const Admin = () => {
     // cascade into the generic save/discard navigation confirmation.
     setIsUnsavedModalOpen(false);
     setPendingTarget(null);
-    requestUpgradePrompt({
+    requestPanelUpgradePrompt({
       featureLabel: '디자인 저장',
-      title: '이 디자인을 저장하려면 업그레이드가 필요해요',
-      description: `${lockedFeatures.join(', ')}은(는) 스탠다드 플랜부터 저장할 수 있습니다. 현재 미리보기는 그대로 유지됩니다.`,
+      title: '이 디자인을 저장하려면 스탠다드 플랜이 필요해요',
+      description: `${lockedFeatures.join(', ')}은(는) 스탠다드 플랜부터 저장할 수 있습니다. 되돌리거나, 결정할 때까지 미리보기를 유지할 수 있어요.`,
+      onDiscard: () => useStore.getState().cancelChanges(),
     });
     return true;
   };
 
   const handleManualSave = async (showSuccessToast = false) => {
-    if (!state.isDirty || isSaving) return false;
+    const currentState = useStore.getState();
+    if (saveInFlightRef.current) return saveInFlightRef.current;
+    if (!currentState.isDirty) return false;
     if (showLockedDesignUpgradePrompt()) return false;
+    if (saveConfirmationTimerRef.current !== null) {
+      window.clearTimeout(saveConfirmationTimerRef.current);
+      saveConfirmationTimerRef.current = null;
+    }
+    setIsSaveConfirmationVisible(false);
     setIsSaving(true);
     setSaveError('');
-    const previousProfile = state.savedSnapshot?.profile;
-    try {
-      state.syncActiveProfileWorkspace();
+    const previousProfile = currentState.savedSnapshot?.profile;
+    const saveOperation = (async (): Promise<boolean> => {
+      try {
+      currentState.syncActiveProfileWorkspace();
       const latestState = useStore.getState();
-      if (state.user?.uid) {
-        await saveUserProfilesData(state.user.uid, latestState.profileWorkspaces, latestState.activeProfileId, {
+      if (latestState.user?.uid) {
+        await saveUserProfilesData(latestState.user.uid, latestState.profileWorkspaces, latestState.activeProfileId, {
           teamMembers: latestState.teamMembers,
           alimtalkSettings: latestState.alimtalkSettings,
           pageViews: latestState.pageViews,
         });
         const usedProfileImages = new Set(latestState.profileWorkspaces.flatMap((workspace) => [workspace.profile.avatarUrl, workspace.profile.bannerUrl, workspace.profile.logoUrl, workspace.design.backgroundImageUrl].filter(Boolean) as string[]));
         await Promise.all([
-          deleteOwnedProfileImage(previousProfile?.avatarUrl, state.user.uid, usedProfileImages),
-          deleteOwnedProfileImage(previousProfile?.bannerUrl, state.user.uid, usedProfileImages),
-          deleteOwnedProfileImage(previousProfile?.logoUrl, state.user.uid, usedProfileImages),
-          deleteOwnedProfileImage(state.savedSnapshot?.backgroundImageUrl, state.user.uid, usedProfileImages),
+          deleteOwnedProfileImage(previousProfile?.avatarUrl, latestState.user.uid, usedProfileImages),
+          deleteOwnedProfileImage(previousProfile?.bannerUrl, latestState.user.uid, usedProfileImages),
+          deleteOwnedProfileImage(previousProfile?.logoUrl, latestState.user.uid, usedProfileImages),
+          deleteOwnedProfileImage(currentState.savedSnapshot?.backgroundImageUrl, latestState.user.uid, usedProfileImages),
+          deleteOwnedProfileImage(currentState.savedSnapshot?.backgroundVideoUrl, latestState.user.uid, usedProfileImages),
         ]);
       }
 
       // Backup save to localStorage
       try {
         localStorage.setItem("linkzip_saved_state", JSON.stringify({
-          ownerUid: state.user?.uid,
-          profile: state.profile,
-          customLinks: state.customLinks,
-          socialLinks: state.socialLinks,
+          ownerUid: latestState.user?.uid,
+          profile: latestState.profile,
+          customLinks: latestState.customLinks,
+          socialLinks: latestState.socialLinks,
           profileWorkspaces: latestState.profileWorkspaces,
           activeProfileId: latestState.activeProfileId,
         }));
@@ -266,19 +279,16 @@ const Admin = () => {
         console.warn("LocalStorage save warning:", e);
       }
 
-      state.markSaved();
+      latestState.markSaved();
       if (showSuccessToast) {
-        if (saveToastTimerRef.current !== null) {
-          window.clearTimeout(saveToastTimerRef.current);
-        }
-        setIsSaveToastVisible(true);
-        saveToastTimerRef.current = window.setTimeout(() => {
-          setIsSaveToastVisible(false);
-          saveToastTimerRef.current = null;
-        }, 2200);
+        setIsSaveConfirmationVisible(true);
+        saveConfirmationTimerRef.current = window.setTimeout(() => {
+          setIsSaveConfirmationVisible(false);
+          saveConfirmationTimerRef.current = null;
+        }, 1800);
       }
-      return true;
-    } catch (error) {
+        return true;
+      } catch (error) {
       console.error("Failed to save", error);
       const rawMessage = error instanceof Error ? error.message : '';
       const isPermissionError = rawMessage.toLowerCase().includes('permission');
@@ -287,11 +297,19 @@ const Admin = () => {
           ? '저장 권한을 확인하지 못했어요. 다시 로그인한 뒤 한 번 더 시도해 주세요.'
           : 'We could not verify permission to save. Sign in again and retry.')
         : (rawMessage || (state.language === 'ko' ? '저장에 실패했습니다.' : 'Failed to save.')));
-      return false;
+        return false;
+      } finally {
+        setIsSaving(false);
+      }
+    })();
+    saveInFlightRef.current = saveOperation;
+    try {
+      return await saveOperation;
     } finally {
-      setIsSaving(false);
+      if (saveInFlightRef.current === saveOperation) saveInFlightRef.current = null;
     }
   };
+  handleManualSaveRef.current = handleManualSave;
 
   useEffect(() => {
     if (activeTab === 'links' || activeTab === 'automation') contentRevisionRef.current += 1;
@@ -301,7 +319,7 @@ const Admin = () => {
     if ((activeTab !== 'links' && activeTab !== 'automation') || !state.isDirty || isSaving) return;
     const scheduledRevision = contentRevisionRef.current;
     const timer = window.setTimeout(() => {
-      void handleManualSave().then((saved) => {
+      void handleManualSaveRef.current().then((saved) => {
         if (saved && contentRevisionRef.current !== scheduledRevision) {
           useStore.setState({ isDirty: true });
         }
@@ -737,7 +755,15 @@ const Admin = () => {
             <div className="h-full w-full overflow-y-auto scrollbar-none">
               <LinkTreePreview
                 stickerEditable={activeTab === 'appearance'}
-                beforeSalesOrder={async () => !useStore.getState().isDirty || handleManualSave()}
+                beforeSalesOrder={async () => {
+                  if (!useStore.getState().isDirty) return 'ready';
+                  const shouldSave = await confirmInPage(
+                    '구매를 계속하려면 현재 변경사항을 먼저 저장해야 합니다.',
+                    { title: '변경사항을 저장할까요?', confirmLabel: '저장하고 계속', cancelLabel: '계속 편집', destructive: false },
+                  );
+                  if (!shouldSave) return 'cancelled';
+                  return await handleManualSave() ? 'ready' : 'failed';
+                }}
               />
             </div>
           </div>

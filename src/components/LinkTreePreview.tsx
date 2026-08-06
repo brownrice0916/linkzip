@@ -38,7 +38,7 @@ interface LinkTreePreviewProps {
   ownerUid?: string;
   design?: Partial<DesignSettings>;
   stickerEditable?: boolean;
-  beforeSalesOrder?: () => Promise<boolean>;
+  beforeSalesOrder?: () => Promise<'ready' | 'cancelled' | 'failed'>;
 }
 
 const getScheduleDate = (value: string | undefined, fallbackYear: number) => {
@@ -161,6 +161,17 @@ const findSubscriptionBlock = (blocks: CustomLink[]): CustomLink | undefined => 
   return undefined;
 };
 
+const findCustomLinkById = (blocks: CustomLink[], blockId: string): CustomLink | null => {
+  for (const block of blocks) {
+    if (block.id === blockId) return block;
+    if (block.links?.length) {
+      const nestedBlock = findCustomLinkById(block.links, blockId);
+      if (nestedBlock) return nestedBlock;
+    }
+  }
+  return null;
+};
+
 const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const store = useStore();
   const profile = props.profile || store.profile;
@@ -217,7 +228,8 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   };
 
   const [activeDonationBlock, setActiveDonationBlock] = useState<CustomLink | null>(null);
-  const [activeSalesBlock, setActiveSalesBlock] = useState<CustomLink | null>(null);
+  const [activeSalesBlockId, setActiveSalesBlockId] = useState<string | null>(null);
+  const activeSalesBlockSnapshotRef = useRef<CustomLink | null>(null);
   const [activeMapBlock, setActiveMapBlock] = useState<CustomLink | null>(null);
   const [activeNoticeBlock, setActiveNoticeBlock] = useState<CustomLink | null>(null);
   const [expandedNoticeId, setExpandedNoticeId] = useState<string | null>(null);
@@ -239,6 +251,19 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const [isStickerOverTrash, setIsStickerOverTrash] = useState(false);
   const [stickerTrashTarget, setStickerTrashTarget] = useState<{ x: number; y: number; radius: number } | null>(null);
   const stickerTrashHoverRef = useRef(false);
+  const currentActiveSalesBlock = activeSalesBlockId
+    ? findCustomLinkById(customLinks, activeSalesBlockId)
+    : null;
+  const activeSalesBlock = currentActiveSalesBlock || (activeSalesBlockId ? activeSalesBlockSnapshotRef.current : null);
+  const isActiveSalesBlockAvailable = Boolean(currentActiveSalesBlock && currentActiveSalesBlock.isVisible !== false);
+  const openSalesBlock = (block: CustomLink) => {
+    activeSalesBlockSnapshotRef.current = block;
+    setActiveSalesBlockId(block.id);
+  };
+  const closeSalesBlock = () => {
+    activeSalesBlockSnapshotRef.current = null;
+    setActiveSalesBlockId(null);
+  };
 
   useEffect(() => {
     if (!isSubscriptionOpen) return;
@@ -2133,7 +2158,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                         type="button"
                         onClick={() => {
                           recordLinkClick(block.id);
-                          setActiveSalesBlock(block);
+                          openSalesBlock(block);
                         }}
                         className={clsx(buttonClass, "group !block overflow-hidden !p-0 text-left")}
                         style={getCustomCardStyle(block)}
@@ -2170,7 +2195,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                       type="button"
                       onClick={() => {
                         recordLinkClick(block.id);
-                        setActiveSalesBlock(block);
+                        openSalesBlock(block);
                       }}
                       className={clsx(buttonClass, "group !min-h-[88px] !justify-start !gap-4 !px-3 !py-3 text-left")}
                       style={getCustomCardStyle(block)}
@@ -2208,7 +2233,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                     type="button"
                     onClick={() => {
                       recordLinkClick(block.id);
-                      setActiveSalesBlock(block);
+                      openSalesBlock(block);
                     }}
                     className={buttonClass}
                     style={getCustomLinkStyle(block)}
@@ -2548,11 +2573,12 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
       {activeSalesBlock && (
         <SalesVisitorModal
           isOpen={!!activeSalesBlock}
-          onClose={() => setActiveSalesBlock(null)}
+          onClose={closeSalesBlock}
           block={activeSalesBlock}
           profile={profile}
           ownerUid={ownerUid}
           beforeCreateOrder={props.beforeSalesOrder}
+          isBlockAvailable={isActiveSalesBlockAvailable}
         />
       )}
     </>

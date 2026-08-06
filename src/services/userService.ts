@@ -9,6 +9,7 @@ import { db } from '../lib/firebase';
 import { isValidUsername, normalizeUsername, sanitizePublicLinks } from '../domain/profileData';
 import { resolveActiveMembershipPlan, validateWorkspacesForPlan } from '../domain/membershipPlans';
 import type { CustomLink, ProfileWorkspace, VerifiedAccountInfo } from '../store/useStore';
+import { getE2EPublicProfile, getE2EUserData, isE2ERuntime, saveE2EUserData } from '../lib/e2eRuntime';
 
 export interface ResolvedUser {
   uid: string;
@@ -49,6 +50,10 @@ const cachePublicProfile = (username: string, value: ResolvedUser | null) => {
 };
 
 export async function getUserByUid(uid: string): Promise<ResolvedUser | null> {
+  if (isE2ERuntime) {
+    const data = getE2EUserData(uid);
+    return data ? { uid, data } : null;
+  }
   const snapshot = await getDoc(doc(db, 'users', uid));
   return snapshot.exists() ? { uid: snapshot.id, data: snapshot.data() } : null;
 }
@@ -56,6 +61,7 @@ export async function getUserByUid(uid: string): Promise<ResolvedUser | null> {
 export async function resolveUserByUsername(username: string): Promise<ResolvedUser | null> {
   const normalized = normalizeUsername(username);
   if (!isValidUsername(normalized)) return null;
+  if (isE2ERuntime) return getE2EPublicProfile(normalized);
 
   const existingRequest = pendingPublicProfiles.get(normalized);
   if (existingRequest) return existingRequest;
@@ -140,6 +146,11 @@ export async function saveUserProfilesData(
   globalData: DocumentData = {},
 ): Promise<void> {
   if (workspaces.length === 0) throw new Error('저장할 프로필이 없습니다.');
+
+  if (isE2ERuntime) {
+    await saveE2EUserData(uid, workspaces, activeProfileId, globalData);
+    return;
+  }
 
   const normalizedWorkspaces = workspaces.map((workspace) => {
     const sanitizedWorkspace = removeLegacyAccountIdentifiers(workspace);
