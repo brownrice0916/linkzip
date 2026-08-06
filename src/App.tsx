@@ -23,6 +23,8 @@ const OnboardingFlow = lazy(() => import("./pages/onboarding/OnboardingFlow"));
 const Admin = lazy(() => import("./pages/Admin"));
 const PublicProfile = lazy(() => import("./pages/PublicProfile"));
 const StoreComingSoon = lazy(() => import("./pages/StoreComingSoon"));
+const StoreEditorPage = lazy(() => import("./pages/StoreEditorPage"));
+const PublicStore = lazy(() => import("./pages/PublicStore"));
 const GuestbookPage = lazy(() => import("./pages/GuestbookPage"));
 const NoticePage = lazy(() => import("./pages/NoticePage").then((module) => ({ default: module.NoticePage })));
 const AnonymousMessagePage = lazy(() => import("./pages/AnonymousMessagePage"));
@@ -38,6 +40,7 @@ const SiteAdmin = lazy(() => import("./pages/SiteAdmin"));
 const BugReportPage = lazy(() => import("./pages/BugReportPage"));
 const KakaoAuthComplete = lazy(() => import("./pages/KakaoAuthComplete"));
 const NaverAuthComplete = lazy(() => import("./pages/NaverAuthComplete"));
+const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 
 const loadedStickers = (design: any): PageSticker[] => {
   if (Array.isArray(design?.stickers)) return design.stickers;
@@ -398,7 +401,7 @@ function App() {
           path="/admin/store"
           element={
             <ProtectedRoute>
-              <StoreComingSoon />
+              {STOREFRONT_AVAILABLE ? <StoreEditorPage /> : <StoreComingSoon />}
             </ProtectedRoute>
           }
         />
@@ -417,7 +420,7 @@ function App() {
         <Route path="/notice/:username" element={<NoticePage />} />
         <Route path="/:username/notice" element={<NoticePage />} />
         <Route path="/:username/message" element={<AnonymousMessagePage />} />
-        <Route path="/:username/shop" element={<StoreComingSoon />} />
+        <Route path="/:username/shop" element={STOREFRONT_AVAILABLE ? <PublicStore /> : <StoreComingSoon />} />
         <Route path="/payment/success" element={<PaymentSuccess />} />
         <Route path="/payment/fail" element={<PaymentFail />} />
         <Route path="/payment/donation/success" element={<DonationPaymentSuccess />} />
@@ -430,6 +433,7 @@ function App() {
 
         {/* Public Profile - Matches anything not defined above */}
         <Route path="/:username" element={<PublicProfile />} />
+        <Route path="*" element={<NotFoundPage />} />
           </Routes>
         </RouteTransitionBoundary>
         <UpgradePromptHost />

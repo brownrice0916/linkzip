@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bug, Plus, Trash2, X } from 'lucide-react';
 import LinkTreePreview from '../LinkTreePreview';
@@ -8,6 +8,7 @@ import PrivateBetaBadge from '../PrivateBetaBadge';
 import { entitlementsForPlan } from '../../domain/membershipPlans';
 import { saveUserProfilesData } from '../../services/userService';
 import { requestUpgradePrompt } from '../UpgradePromptHost';
+import { confirmInPage } from '../../utils/confirmInPage';
 
 const profilePreviewBackdrop = (workspace: ProfileWorkspace) => {
   if (workspace.templateType === 'color') {
@@ -42,6 +43,8 @@ const workspaceFromCurrentState = (state: ReturnType<typeof useStore.getState>):
     buttonShadow: state.buttonShadow,
     buttonColor: state.buttonColor,
     buttonTextColor: state.buttonTextColor,
+    buttonBorderColor: state.buttonBorderColor,
+    buttonBorderWidth: state.buttonBorderWidth,
     buttonOpacity: state.buttonOpacity,
     buttonTextOpacity: state.buttonTextOpacity,
     fontFamily: state.fontFamily,
@@ -49,6 +52,16 @@ const workspaceFromCurrentState = (state: ReturnType<typeof useStore.getState>):
     pageTextColor: state.pageTextColor,
     pageTextOpacity: state.pageTextOpacity,
     backgroundOpacity: state.backgroundOpacity,
+    backgroundStyle: state.backgroundStyle,
+    backgroundGradient: state.backgroundGradient,
+    backgroundPattern: state.backgroundPattern,
+    backgroundPatternColor: state.backgroundPatternColor,
+    backgroundImageUrl: state.backgroundImageUrl,
+    backgroundImageFit: state.backgroundImageFit,
+    backgroundVideoUrl: state.backgroundVideoUrl,
+    backgroundVideoBlur: state.backgroundVideoBlur,
+    textScale: state.textScale,
+    textScalePercent: state.textScalePercent,
     sticker: state.sticker,
     stickerX: state.stickerX,
     stickerY: state.stickerY,
@@ -66,10 +79,9 @@ const AdminProfilesHome: React.FC = () => {
   const [error, setError] = useState('');
   const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
 
-  const workspaces = useMemo(
-    () => state.profileWorkspaces.length > 0 ? state.profileWorkspaces : [workspaceFromCurrentState(state)],
-    [state.profileWorkspaces, state.activeProfileId, state.profile, state.templateType, state.templateValue, state.socialLinks, state.customLinks, state.buttonStyle, state.buttonRoundness, state.buttonShadow, state.buttonColor, state.buttonTextColor, state.buttonOpacity, state.buttonTextOpacity, state.fontFamily, state.titleFontFamily, state.pageTextColor, state.pageTextOpacity, state.backgroundOpacity, state.sticker, state.stickerX, state.stickerY, state.stickers],
-  );
+  const workspaces = state.profileWorkspaces.length > 0
+    ? state.profileWorkspaces
+    : [workspaceFromCurrentState(state)];
   const maxProfiles = entitlementsForPlan(state.membershipPlan).maxProfiles;
   const showProfileUpgrade = () => requestUpgradePrompt({
     featureLabel: isKo ? '프로필 추가' : 'More profiles',
@@ -93,9 +105,11 @@ const AdminProfilesHome: React.FC = () => {
       return;
     }
     const displayName = workspace.profile.name || workspace.profile.username;
-    const confirmed = window.confirm(isKo
+    const confirmed = await confirmInPage(isKo
       ? `“${displayName}” (linkzip.kr/${workspace.profile.username}) 프로필을 정말 영구 삭제할까요?\n\n링크, 디자인, 공개 페이지가 모두 삭제되며 되돌릴 수 없습니다.`
-      : `Permanently delete “${displayName}” (linkzip.kr/${workspace.profile.username})?\n\nIts links, design, and public page will be deleted and cannot be restored.`);
+      : `Permanently delete “${displayName}” (linkzip.kr/${workspace.profile.username})?\n\nIts links, design, and public page will be deleted and cannot be restored.`, {
+      confirmLabel: isKo ? '영구 삭제' : 'Delete permanently',
+    });
     if (!confirmed) return;
 
     setDeletingProfileId(workspace.id);

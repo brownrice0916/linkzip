@@ -10,7 +10,7 @@ import {
   type ReservationScheduleItem,
 } from "../store/useStore";
 import { STOREFRONT_AVAILABLE } from "../config/featureFlags";
-import { EllipsisVertical, Link2, X, Mail, Copy, Check, Share2, Bell, ExternalLink, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, ShoppingBag, FileDown, MapPin, HandHeart, MoveDiagonal2, Trash2 } from "lucide-react";
+import { EllipsisVertical, Link2, X, Mail, Copy, Check, Share2, Bell, ExternalLink, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, ShoppingBag, FileDown, MapPin, HandHeart, MoveDiagonal2, Trash2, Search } from "lucide-react";
 import { getLinkIcon } from "../lib/icons";
 import { getSocialUrl, normalizeSocialPlatform } from "../lib/social";
 import { DonationVisitorModal } from "./DonationVisitorModal";
@@ -26,6 +26,7 @@ import { getThemeDesignPreset, getThemeWallpaperStyle } from "../domain/themePre
 import BusinessFooter from "./BusinessFooter";
 import { getPublicFileDownloadUrl } from "../services/storageService";
 import { ensureDesignFontLoaded } from "../services/fontLoader";
+import { getBackgroundPatternStyle } from "../domain/backgroundPatterns";
 
 interface LinkTreePreviewProps {
   profile?: UserProfile;
@@ -63,11 +64,9 @@ const isScheduleOnCalendarDay = (schedule: ReservationScheduleItem, year: number
   return target.getTime() >= start.getTime() && target.getTime() <= end.getTime();
 };
 
-const getInitialCalendarView = (schedules: ReservationScheduleItem[]) => {
+const getInitialCalendarView = () => {
   const today = new Date();
-  const firstScheduleDate = schedules.map((schedule) => getScheduleDate(schedule.startDate, today.getFullYear())).find(Boolean);
-  const initialDate = firstScheduleDate || today;
-  return { year: initialDate.getFullYear(), month: initialDate.getMonth() + 1 };
+  return { year: today.getFullYear(), month: today.getMonth() + 1 };
 };
 
 const isSchedulePast = (schedule: ReservationScheduleItem, now = new Date()) => {
@@ -119,6 +118,14 @@ const colorWithOpacity = (color: string, opacity: number) => {
     return `rgba(${red}, ${green}, ${blue}, ${clampedOpacity / 100})`;
   }
   return `color-mix(in srgb, ${color} ${clampedOpacity}%, transparent)`;
+};
+
+const profileBackgroundGradients: Record<string, string> = {
+  sunset: 'linear-gradient(145deg, #ffd7a8 0%, #ff9bb3 48%, #9c8cff 100%)',
+  ocean: 'linear-gradient(145deg, #b8f3ff 0%, #68bde7 48%, #4169c1 100%)',
+  lavender: 'linear-gradient(145deg, #f3dcff 0%, #c9b6ff 52%, #9d86ef 100%)',
+  mint: 'linear-gradient(145deg, #d5fff0 0%, #83e5c4 52%, #58b6ae 100%)',
+  midnight: 'linear-gradient(145deg, #182136 0%, #29375f 50%, #684271 100%)',
 };
 
 const getThumbnailImageStyle = (link: CustomLink): React.CSSProperties => {
@@ -235,6 +242,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const [expandedNoticeId, setExpandedNoticeId] = useState<string | null>(null);
   const [activeMapContainer, setActiveMapContainer] = useState<HTMLElement | null>(null);
   const [isSubscriptionOpen, setIsSubscriptionOpen] = useState(false);
+  const [pageSearchQuery, setPageSearchQuery] = useState("");
   const [expandedReservationIds, setExpandedReservationIds] = useState<Record<string, boolean>>({});
   const [activeCalendarDay, setActiveCalendarDay] = useState<{ blockId: string; day: number } | null>(null);
   const [calendarViews, setCalendarViews] = useState<Record<string, { year: number; month: number }>>({});
@@ -345,11 +353,9 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const buttonTextColor = usePresetDefaults ? presetDesign.buttonTextColor : designSource.buttonTextColor;
   const buttonBorderColor = designSource.buttonBorderColor ?? store.buttonBorderColor ?? buttonTextColor ?? '#111827';
   const buttonBorderWidth = designSource.buttonBorderWidth ?? store.buttonBorderWidth ?? (buttonStyle === 'outline' ? 2 : 0);
-  const effectiveButtonBorderWidth = buttonStyle === 'solid'
-    ? 0
-    : buttonStyle === 'glass'
-      ? Math.max(buttonBorderWidth, 1)
-      : buttonBorderWidth;
+  const effectiveButtonBorderWidth = buttonStyle === 'glass'
+    ? Math.max(buttonBorderWidth, 1)
+    : buttonBorderWidth;
   const buttonOpacity = usePresetDefaults ? presetDesign.buttonOpacity : (designSource.buttonOpacity ?? store.buttonOpacity);
   const buttonTextOpacity = usePresetDefaults ? presetDesign.buttonTextOpacity : (designSource.buttonTextOpacity ?? store.buttonTextOpacity);
   const fontFamily = usePresetDefaults ? presetDesign.fontFamily : (designSource.fontFamily || store.fontFamily);
@@ -362,11 +368,23 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const pageTextColor = usePresetDefaults ? presetDesign.pageTextColor : designSource.pageTextColor;
   const pageTextOpacity = usePresetDefaults ? presetDesign.pageTextOpacity : (designSource.pageTextOpacity ?? store.pageTextOpacity);
   const backgroundOpacity = usePresetDefaults ? presetDesign.backgroundOpacity : (designSource.backgroundOpacity ?? store.backgroundOpacity);
+  const backgroundStyle = (props.design ? designSource.backgroundStyle : store.backgroundStyle) ?? 'fill';
+  const backgroundGradient = (props.design ? designSource.backgroundGradient : store.backgroundGradient) ?? 'sunset';
+  const backgroundPattern = (props.design ? designSource.backgroundPattern : store.backgroundPattern) ?? 'dots';
+  const backgroundPatternColor = (props.design ? designSource.backgroundPatternColor : store.backgroundPatternColor) ?? '#912222';
   const backgroundImageUrl = props.design ? designSource.backgroundImageUrl : store.backgroundImageUrl;
   const backgroundImageFit = (props.design ? designSource.backgroundImageFit : store.backgroundImageFit) ?? 'cover';
+  const backgroundVideoUrl = props.design ? designSource.backgroundVideoUrl : store.backgroundVideoUrl;
+  const backgroundVideoBlur = Math.max(0, Math.min(20, (props.design ? designSource.backgroundVideoBlur : store.backgroundVideoBlur) ?? 0));
+  const effectiveBackgroundStyle = (props.design ? designSource.backgroundStyle : store.backgroundStyle)
+    || (backgroundVideoUrl ? 'video' : backgroundImageUrl ? 'image' : 'fill');
   // Reader preference, deliberately not part of the theme presets: switching
   // themes must not silently resize someone's page copy.
   const textScale = (props.design ? designSource.textScale : store.textScale) ?? 'md';
+  const textScalePercent = Math.max(80, Math.min(140,
+    (props.design ? designSource.textScalePercent : store.textScalePercent)
+      ?? ({ sm: 90, md: 100, lg: 115 }[textScale]),
+  ));
   const legacySticker = designSource.sticker ?? (props.design ? '' : store.sticker) ?? presetDesign.sticker;
   const configuredStickers = designSource.stickers ?? (props.design ? undefined : store.stickers);
   const pageStickers = Array.isArray(configuredStickers)
@@ -722,12 +740,18 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
     shadowClass =
       "border-2 border-black shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]";
 
-  let containerClass = `flex flex-col items-center w-full min-h-screen transition-colors duration-200 relative`;
+  let containerClass = `flex flex-col items-center w-full min-h-screen overflow-x-hidden transition-colors duration-200 relative`;
   let containerStyle: React.CSSProperties = {
     fontFamily: fontFamily ? `'${fontFamily}', sans-serif` : "sans-serif",
     ...(!isColor ? presetWallpaper : {}),
   };
-  if (backgroundImageUrl) {
+  (containerStyle as React.CSSProperties & Record<'--linkzip-text-scale', number>)['--linkzip-text-scale'] = textScalePercent / 100;
+  if (effectiveBackgroundStyle === 'gradient') {
+    containerStyle.backgroundImage = profileBackgroundGradients[backgroundGradient] || profileBackgroundGradients.sunset;
+    containerStyle.backgroundColor = undefined;
+  } else if (effectiveBackgroundStyle === 'pattern') {
+    Object.assign(containerStyle, getBackgroundPatternStyle(backgroundPattern, backgroundPatternColor));
+  } else if (effectiveBackgroundStyle === 'image' && backgroundImageUrl) {
     containerStyle.backgroundImage = `url("${backgroundImageUrl.replace(/["\\]/g, '\\$&')}")`;
     containerStyle.backgroundPosition = 'center';
     containerStyle.backgroundRepeat = backgroundImageFit === 'tile' ? 'repeat' : 'no-repeat';
@@ -744,7 +768,9 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
 
   // Preset & Color Theme Styles
   if (isColor) {
-    containerStyle.backgroundColor = colorWithOpacity(templateValue, backgroundOpacity ?? 100);
+    if (effectiveBackgroundStyle === 'fill') {
+      containerStyle.backgroundColor = colorWithOpacity(templateValue, backgroundOpacity ?? 100);
+    }
     const isDark = templateValue === "#0f172a";
     if (!pageTextColor) textClass = isDark ? "text-white" : "text-gray-900";
     themeDefaultBtnClass = isDark
@@ -899,20 +925,20 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   buttonClass += ` ${buttonSurfaceClass}`;
 
   let socialIconClass = "w-7 h-7 hover:scale-110 transition-transform";
-  const socialControlStyle: React.CSSProperties = {
-    ...(buttonColor ? { backgroundColor: colorWithOpacity(buttonColor, buttonOpacity ?? 100) } : {}),
-    ...(buttonTextColor ? { color: colorWithOpacity(buttonTextColor, buttonTextOpacity ?? 100) } : {}),
-  };
 
   const getSocialIconStyle = (link?: CustomLink | SocialLink): React.CSSProperties => {
     const blockLink = link as CustomLink | undefined;
     const socialLink = link as SocialLink | undefined;
     const style = blockLink?.customStyle;
     const iconColor = style?.iconColor || blockLink?.buttonTextColor || buttonTextColor || pageTextColor;
-    // Per-icon fill, chosen in the social link editor. No ring by default --
-    // the icons read as plain glyphs until a background is picked.
-    const fill = style?.iconBackgroundColor || socialLink?.backgroundColor;
-    const fillOpacity = style?.iconBackgroundOpacity ?? socialLink?.backgroundOpacity ?? 100;
+    // Keep SNS blocks visually ungrouped: their block background color fills
+    // each circular icon instead of creating one card behind the whole row.
+    const fill = style?.iconBackgroundColor || blockLink?.buttonColor || socialLink?.backgroundColor;
+    const fillOpacity = style?.iconBackgroundColor
+      ? (style.iconBackgroundOpacity ?? 100)
+      : blockLink?.buttonColor
+        ? (style?.opacity ?? buttonOpacity ?? 100)
+        : (socialLink?.backgroundOpacity ?? 100);
 
     return {
       backgroundColor: fill ? colorWithOpacity(fill, fillOpacity) : 'transparent',
@@ -955,10 +981,37 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const subscriptionBlock = findSubscriptionBlock(customLinks);
   const showStoreButton = STOREFRONT_AVAILABLE && profile.storefront?.enabled === true && profile.storefront.showOnProfile !== false;
   const storeUrl = `/${profile.username || "preview"}/shop`;
-  const visibleCustomLinks = customLinks.filter((block) => (
+  const baseVisibleCustomLinks = customLinks.filter((block) => (
     block.isVisible !== false &&
     (block.blockKind !== "store" || (STOREFRONT_AVAILABLE && (profile.storefront?.enabled === true || !isPublic)))
   ));
+  const normalizedPageSearchQuery = pageSearchQuery.trim().toLocaleLowerCase();
+  const blockMatchesPageSearch = (block: CustomLink): boolean => {
+    const searchableText = [
+      block.title,
+      block.publicTitle,
+      block.fileConfig?.title,
+      block.fileConfig?.description,
+      block.fileConfig?.fileName,
+      block.mapConfig?.query,
+      block.donationConfig?.mainText,
+      block.donationConfig?.detailText,
+      block.customerInfoConfig?.mainText,
+      block.customerInfoConfig?.detailText,
+      block.salesConfig?.mainText,
+      block.salesConfig?.description,
+      ...(block.notices || []).flatMap((notice) => [notice.title, notice.content]),
+      ...(block.reservationConfig?.schedules || []).map((schedule) => schedule.title),
+      ...(block.salesConfig?.products || []).flatMap((product) => [product.name, product.fileName]),
+      ...(block.snsLinks || []).flatMap((social) => [social.platform, social.value]),
+    ].filter(Boolean).join(" ").toLocaleLowerCase();
+    return searchableText.includes(normalizedPageSearchQuery)
+      || (block.links || []).some((nestedBlock) => nestedBlock.isVisible !== false && blockMatchesPageSearch(nestedBlock));
+  };
+  const visibleCustomLinks = baseVisibleCustomLinks.filter((block) => (
+    block.type === "search" || !normalizedPageSearchQuery || blockMatchesPageSearch(block)
+  ));
+  const visibleSearchResultCount = visibleCustomLinks.filter((block) => block.type !== "search").length;
 
   const handleCopyEmail = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -1043,6 +1096,19 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
         data-text-scale={textScale}
         style={containerStyle}
       >
+        {effectiveBackgroundStyle === 'video' && backgroundVideoUrl && (
+          <video
+            className="linkzip-background-video pointer-events-none absolute inset-0 h-full w-full object-cover"
+            src={backgroundVideoUrl}
+            autoPlay
+            muted
+            loop
+            playsInline
+            preload="metadata"
+            aria-hidden="true"
+            style={{ filter: `blur(${backgroundVideoBlur}px)`, transform: `scale(${1 + backgroundVideoBlur / 160})` }}
+          />
+        )}
         {pageStickers.map((pageSticker, index) => {
           const dragPosition = stickerDragPositions[pageSticker.id];
           const stickerX = dragPosition?.x ?? pageSticker.x;
@@ -1064,10 +1130,10 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
             onTouchEnd={(event) => finishStickerTouch(event, pageSticker.id)}
             onTouchCancel={(event) => finishStickerTouch(event, pageSticker.id)}
             className={clsx(
-              "group absolute z-40 select-none drop-shadow-lg",
-              props.stickerEditable ? "cursor-grab rounded-2xl ring-2 ring-white/80 active:cursor-grabbing active:scale-105" : "pointer-events-none"
+              "linkzip-page-sticker group absolute z-40 select-none drop-shadow-lg",
+              props.stickerEditable ? "cursor-grab rounded-2xl ring-0 hover:ring-2 hover:ring-white/80 focus-visible:ring-2 focus-visible:ring-white/80 active:cursor-grabbing active:scale-105 active:ring-2 active:ring-white/80" : "pointer-events-none"
             )}
-            style={{ left: `${stickerX}%`, top: `${stickerY}%`, width: `${stickerSize}%`, transform: 'translate(-50%, -50%)', touchAction: 'none' }}
+            style={{ position: 'absolute', zIndex: 40, left: `${stickerX}%`, top: `${stickerY}%`, width: `${stickerSize}%`, transform: 'translate(-50%, -50%)', touchAction: 'none' }}
           >
             {/^(?:https?:\/\/|\/)/.test(pageSticker.value) ? <img src={pageSticker.value} alt="" draggable={false} className="h-auto w-full object-contain" /> : <span className="block text-center leading-none" style={{ fontSize: `${Math.max(24, stickerSize * 3)}px` }}>{pageSticker.value}</span>}
             {props.stickerEditable && !props.design && hasFinePointer && (
@@ -1100,9 +1166,9 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
           </div>
           );
         })}
-        {/* Banner Header Image (Only for banner layout - flush to top edge) */}
+        {/* Full-width banner with the profile image overlapping its lower edge. */}
         {profile.profileLayout === "banner" && (
-          <div className="w-full h-48 sm:h-52 bg-gray-200 relative shrink-0 overflow-hidden">
+          <div className="relative h-48 w-full shrink-0 overflow-hidden bg-gray-200 sm:h-52">
             {profile.bannerUrl ? (
               <img
                 src={profile.bannerUrl}
@@ -1110,7 +1176,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 loading="eager"
                 fetchPriority="high"
                 decoding="async"
-                className="w-full h-full object-cover"
+                className="h-full w-full object-cover"
               />
             ) : (
               <div className="w-full h-full bg-gradient-to-r from-red-500 via-rose-500 to-pink-500 flex items-center justify-center text-white text-xs font-bold">
@@ -1123,7 +1189,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
         {/* Top Header Icons */}
         <div
           className={clsx(
-            "w-full flex justify-between items-center p-6 z-30",
+            "w-full flex justify-between items-center p-4 z-30",
             profile.profileLayout === "banner"
               ? "absolute top-0 left-0 right-0"
               : "relative"
@@ -1150,13 +1216,13 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
             title="프로필 공유"
             onClick={() => setIsProfileShareOpen(true)}
             className={clsx(
-              "w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition shadow-2xs hover:scale-105",
+              "w-11 h-11 rounded-full flex items-center justify-center cursor-pointer outline-none transition shadow-2xs hover:scale-105 focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-offset-2",
               profile.profileLayout === "banner"
                 ? "bg-white/70 backdrop-blur-md hover:bg-white/90 text-gray-900"
                 : "bg-black/5 hover:bg-black/10"
             )}
           >
-            <Share2 className={clsx("w-5 h-5", profile.profileLayout === "banner" ? "text-gray-900" : textClass)} />
+            <Share2 aria-hidden="true" className={clsx("w-5 h-5", profile.profileLayout === "banner" ? "text-gray-900" : textClass)} />
           </button>
 
           <div className="flex items-center gap-2">
@@ -1175,7 +1241,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   profile.profileLayout === "banner" ? undefined : textClass,
                 )}
               >
-                <ShoppingBag className="h-4 w-4" />
+                <ShoppingBag aria-hidden="true" className="h-4 w-4" />
                 <span>스토어</span>
               </a>
             )}
@@ -1186,26 +1252,26 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 title="구독하기"
                 onClick={() => setIsSubscriptionOpen(true)}
                 className={clsx(
-                  "w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition shadow-2xs hover:scale-105",
+                  "w-11 h-11 rounded-full flex items-center justify-center cursor-pointer outline-none transition shadow-2xs hover:scale-105 focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-offset-2",
                   profile.profileLayout === "banner"
                     ? "bg-white/70 backdrop-blur-md hover:bg-white/90 text-gray-900"
                     : "bg-black/5 hover:bg-black/10"
                 )}
               >
-                <Bell className={clsx("w-5 h-5", profile.profileLayout === "banner" ? "text-gray-900" : textClass)} />
+                <Bell aria-hidden="true" className={clsx("w-5 h-5", profile.profileLayout === "banner" ? "text-gray-900" : textClass)} />
               </button>
             )}
             {!showStoreButton && !subscriptionBlock && <span aria-hidden="true" className="h-11 w-11" />}
           </div>
         </div>
 
-        <div className="w-full px-6 flex flex-col items-center pb-24 relative z-10">
+        <div className="relative z-10 flex w-full flex-col items-center px-4 pb-24">
           {/* Profile Avatar based on Layout */}
-          <div className="relative">
+          <div className={clsx('relative', profile.profileLayout === 'hero' && 'w-full')}>
             {profile.profileLayout === "hero" ? (
-              <div className="w-full max-w-[320px] relative overflow-hidden mb-4 shrink-0 flex flex-col items-center">
+              <div className="relative -mx-4 -mt-[76px] mb-4 flex w-[calc(100%+2rem)] shrink-0 flex-col items-center overflow-hidden">
                 <div
-                  className="relative w-full aspect-square max-h-[300px] overflow-hidden flex items-center justify-center"
+                  className="relative flex aspect-square w-full items-center justify-center overflow-hidden bg-black/5"
                   style={{
                     WebkitMaskImage:
                       "linear-gradient(to bottom, rgba(0,0,0,1) 45%, rgba(0,0,0,0) 98%)",
@@ -1214,14 +1280,27 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   }}
                 >
                   {profile.avatarUrl ? (
-                    <img
-                      src={profile.avatarUrl}
-                      alt={profile.name}
-                      loading="eager"
-                      fetchPriority="high"
-                      decoding="async"
-                      className="w-full h-full object-cover"
-                    />
+                    <>
+                      {(profile.heroImageFit || 'contain') === 'contain' && (
+                        <img
+                          src={profile.avatarUrl}
+                          alt=""
+                          aria-hidden="true"
+                          className="absolute inset-0 h-full w-full scale-110 object-cover opacity-45 blur-2xl"
+                        />
+                      )}
+                      <img
+                        src={profile.avatarUrl}
+                        alt={profile.name}
+                        loading="eager"
+                        fetchPriority="high"
+                        decoding="async"
+                        className={clsx(
+                          'relative z-10 h-full w-full',
+                          (profile.heroImageFit || 'contain') === 'contain' ? 'object-contain' : 'object-cover',
+                        )}
+                      />
+                    </>
                   ) : null}
                 </div>
               </div>
@@ -1305,31 +1384,27 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
             </p>
           )}
 
-          {/* Contact Email Badge (Click to Copy) */}
+          {/* Plain contact email; clicking still copies the address. */}
           {profile.showEmail !== false && profile.email && (
             <button
               type="button"
               onClick={handleCopyEmail}
               className={clsx(
-                "inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold mb-5 px-3.5 py-1.5 rounded-full transition cursor-pointer shadow-2xs group hover:scale-105",
-                templateValue.startsWith("neo-")
-                  ? "bg-black text-white border-2 border-black"
-                  : "bg-black/5 hover:bg-black/10 text-gray-900",
+                "group -my-3 inline-flex min-h-11 cursor-pointer items-center gap-1.5 border-0 bg-transparent px-2 py-3 text-xs font-semibold shadow-none transition-opacity hover:opacity-100",
                 textClass,
-                "opacity-90"
+                "opacity-80"
               )}
-              title="이메일 주소 복사"
-              style={socialControlStyle}
+              title={emailCopied ? "복사됨" : "이메일 주소 복사"}
+              aria-label={emailCopied ? `${profile.email}, 복사됨` : `${profile.email}, 클릭하여 복사`}
             >
-              <Mail className="w-3.5 h-3.5 opacity-80" />
+              <Mail className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{profile.email}</span>
               {emailCopied ? (
-                <span className="text-[10px] font-bold text-green-500 flex items-center gap-0.5 ml-0.5 animate-in zoom-in-50">
-                  <Check className="w-3.5 h-3.5 text-green-500" /> 복사됨
-                </span>
+                <Check className="h-3.5 w-3.5 shrink-0 text-green-600" aria-hidden="true" />
               ) : (
-                <Copy className="w-3 h-3 opacity-40 group-hover:opacity-100 ml-0.5 transition" />
+                <Copy className="h-3 w-3 shrink-0 opacity-45 transition-opacity group-hover:opacity-100" aria-hidden="true" />
               )}
+              <span className="sr-only" aria-live="polite">{emailCopied ? "복사됨" : ""}</span>
             </button>
           )}
 
@@ -1365,14 +1440,48 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
           )}
 
           {/* Custom Links & Collections */}
-          <div className="w-full space-y-4 mb-12">
+          <div className={clsx("mb-12 w-full space-y-3", socialLinks.length === 0 && "mt-4")}>
             {visibleCustomLinks.map((block) => {
+              if (block.type === "search") {
+                return (
+                  <div key={block.id} data-preview-block-id={block.id} className="relative w-full">
+                    <Search className="pointer-events-none absolute left-4 top-1/2 z-10 h-5 w-5 -translate-y-1/2 opacity-55" aria-hidden="true" />
+                    <input
+                      type="search"
+                      value={pageSearchQuery}
+                      onChange={(event) => setPageSearchQuery(event.target.value)}
+                      placeholder={store.language === "ko" ? "이 페이지에서 검색" : "Search this page"}
+                      aria-label={store.language === "ko" ? "페이지 내 검색" : "Search this page"}
+                      className={clsx(
+                        "h-14 w-full rounded-[inherit] border-0 bg-transparent pl-12 pr-12 text-sm font-semibold outline-none placeholder:opacity-45",
+                        buttonSurfaceClass,
+                        shadowClass,
+                      )}
+                      style={{ ...getCustomCardStyle(block), paddingLeft: 48, paddingRight: 48 }}
+                    />
+                    {pageSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setPageSearchQuery("")}
+                        className="absolute right-1.5 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full outline-none transition hover:bg-black/10 focus-visible:ring-2 focus-visible:ring-current focus-visible:ring-inset"
+                        aria-label={store.language === "ko" ? "검색어 지우기" : "Clear search"}
+                      >
+                        <X aria-hidden="true" className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                );
+              }
               if (block.type === "collection") {
                 const collectionTitle = block.title.trim();
+                const collectionTitleMatchesSearch = normalizedPageSearchQuery
+                  ? collectionTitle.toLocaleLowerCase().includes(normalizedPageSearchQuery)
+                  : false;
                 const collectionLinks = (block.links || []).filter((link) =>
                   link.isVisible !== false &&
                   (link.blockKind !== "store" || (STOREFRONT_AVAILABLE && (profile.storefront?.enabled === true || !isPublic))) &&
-                  (link.type !== 'map' || Boolean(link.mapConfig?.query.trim()))
+                  (link.type !== 'map' || Boolean(link.mapConfig?.query.trim())) &&
+                  (!normalizedPageSearchQuery || collectionTitleMatchesSearch || blockMatchesPageSearch(link))
                 );
                 const collectionStyle = block.collectionStyle || (block.layout && block.layout !== 'list' ? 'image' : 'classic');
                 const effectiveCollectionLayout = (collectionStyle === 'image' ? 'grid' : (block.layout || 'list')) as 'list' | 'grid' | 'carousel';
@@ -1380,7 +1489,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   if (isPublic || collectionStyle !== 'image') return null;
                   const placeholderColumns = block.collectionColumns === 3 ? 3 : 2;
                   return (
-                    <div key={block.id} data-preview-block-id={block.id} className="w-full pt-2" aria-label={`${placeholderColumns}열 이미지 그룹 미리보기`}>
+                    <div key={block.id} data-preview-block-id={block.id} className="w-full" aria-label={`${placeholderColumns}열 이미지 그룹 미리보기`}>
                       {collectionTitle && <h3 className={clsx("mb-3 pl-1 text-sm font-bold", textClass)}>{collectionTitle}</h3>}
                       <div className={clsx("grid gap-3", placeholderColumns === 3 ? "grid-cols-3" : "grid-cols-2")} aria-hidden="true">
                         {Array.from({ length: placeholderColumns }).map((_, index) => (
@@ -1405,7 +1514,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   const canGoBack = carouselNavigation?.canGoBack ?? false;
                   const canGoForward = carouselNavigation?.canGoForward ?? (collectionLinks.length > 2);
                   return (
-                    <div key={block.id} data-preview-block-id={block.id} className="w-full pt-2">
+                    <div key={block.id} data-preview-block-id={block.id} className="w-full">
                       {collectionTitle && <h3 className={clsx("mb-3 pl-1 text-sm font-bold", textClass)}>{collectionTitle}</h3>}
                       <div className="group/carousel relative">
                         <div
@@ -1477,7 +1586,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                     : (isEven ? "grid-cols-2" : "grid-cols-3");
 
                   return (
-                    <div key={block.id} data-preview-block-id={block.id} className="w-full pt-2">
+                    <div key={block.id} data-preview-block-id={block.id} className="w-full">
                       {collectionTitle && (
                         <h3
                           className={clsx(
@@ -1488,7 +1597,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                           {collectionTitle}
                         </h3>
                       )}
-                      <div className={clsx("grid gap-3", gridColsClass)}>
+                      <div className={clsx("grid auto-rows-fr items-stretch gap-3", gridColsClass)}>
                         {collectionLinks.map((link) => {
                           const isImage =
                             link.thumbnailType === "image" ||
@@ -1537,7 +1646,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                               rel="noopener noreferrer"
                               onClick={() => recordLinkClick(link.id)}
                               className={clsx(
-                                "rounded-2xl flex flex-col items-center justify-center p-2 bg-white/20 backdrop-blur-md border border-white/20 hover:scale-105 transition-transform",
+                                "flex h-full min-h-0 flex-col items-center justify-start rounded-2xl border border-white/20 bg-white/20 px-2 py-3 backdrop-blur-md transition-transform hover:scale-105",
                                 isEven ? "aspect-[4/3]" : "aspect-square"
                               )}
                               style={{
@@ -1567,13 +1676,10 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                                   )}
                                 </div>
                               )}
-                              <span
-                                className={clsx(
-                                  "text-[10px] font-bold text-center line-clamp-2 leading-tight",
-                                  textClass
-                                )}
-                              >
-                                {link.title || "링크 제목"}
+                              <span className={clsx("flex min-h-[2.5em] flex-1 items-center justify-center text-center", textClass)}>
+                                <span className="line-clamp-2 text-[10px] font-bold leading-tight">
+                                  {link.title || "링크 제목"}
+                                </span>
                               </span>
                             </a>
                           );
@@ -1584,7 +1690,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 } else {
                   // List Layout
                   return (
-                    <div key={block.id} data-preview-block-id={block.id} className="w-full pt-2">
+                    <div key={block.id} data-preview-block-id={block.id} className="w-full">
                       {collectionTitle && (
                         <h3
                           className={clsx(
@@ -1661,7 +1767,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                                   )}
                                 </div>
                               )}
-                              <span className="pointer-events-none absolute inset-x-16 top-1/2 -translate-y-1/2 truncate text-center font-semibold text-[15px]">
+                              <span className="pointer-events-none absolute inset-x-16 top-1/2 line-clamp-2 -translate-y-1/2 whitespace-normal text-center font-semibold leading-tight text-[15px]">
                                 {link.title || "링크 제목"}
                               </span>
                             </a>
@@ -1741,7 +1847,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                     </div>
                     {hasCaption && (
                       <div className="image-card-caption flex min-h-14 items-center justify-between gap-3 px-5 py-3">
-                        <span className="min-w-0 flex-1 truncate text-center text-[15px] font-bold">{block.title}</span>
+                        <span className="min-w-0 flex-1 line-clamp-2 whitespace-normal text-center text-[15px] font-bold leading-tight">{block.title}</span>
                         <EllipsisVertical className="h-5 w-5 shrink-0 opacity-55" />
                       </div>
                     )}
@@ -1814,8 +1920,8 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                         )}
                       </div>
                     )}
-                    <div className="relative z-[1] pointer-events-none flex-1 text-center truncate">
-                      <span className="font-bold text-[15px] block truncate">
+                    <div className="relative z-[1] pointer-events-none min-w-0 flex-1 text-center">
+                      <span className="block line-clamp-2 whitespace-normal font-bold leading-tight text-[15px]">
                         {(block.fileConfig?.title || block.title || "파일 다운로드").replace(/^[📁📂🗂]\uFE0F?\s*/u, "")}
                       </span>
                       {block.fileConfig?.fileName && (
@@ -1854,7 +1960,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
               if (block.type === 'sns') {
                 const items = block.snsLinks || [];
                 return (
-                  <div key={block.id} data-preview-block-id={block.id} className="w-full flex items-center justify-center gap-3.5 py-3 flex-wrap">
+                  <div key={block.id} data-preview-block-id={block.id} className="flex w-full flex-wrap items-center justify-center gap-3.5 py-1">
                     {items.map((item) => {
                       const Icon = getLinkIcon(normalizeSocialPlatform(item.platform));
                       const isPhone = item.platform === 'phone';
@@ -1893,7 +1999,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 const previewSchedules = isPublic
                   ? config.schedules.filter((schedule) => !isSchedulePast(schedule, today))
                   : config.schedules;
-                const initialCalendarView = getInitialCalendarView(previewSchedules);
+                const initialCalendarView = getInitialCalendarView();
                 const calendarView = calendarViews[block.id] || initialCalendarView;
                 const calendarYear = calendarView.year;
                 const calendarMonth = calendarView.month;
@@ -2066,7 +2172,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 return (
                   <a key={block.id} data-preview-block-id={block.id} href={`/${profile.username || 'preview'}/message`} onClick={() => recordLinkClick(block.id)} className={clsx(buttonClass, "relative min-h-[68px]")} style={getCustomLinkStyle(block)}>
                     <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full" style={getThemedLinkIconContainerStyle(block)}><MessageIcon className="h-5 w-5" /></span>
-                    <span className="pointer-events-none absolute inset-x-16 top-1/2 -translate-y-1/2 truncate text-center text-[15px] font-bold">{block.title || '익명 메시지 보내기'}</span>
+                    <span className="pointer-events-none absolute inset-x-16 top-1/2 line-clamp-2 -translate-y-1/2 whitespace-normal text-center text-[15px] font-bold leading-tight">{block.title || '익명 메시지 보내기'}</span>
                     <span
                       role="button"
                       tabIndex={0}
@@ -2092,7 +2198,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   return (
                     <a key={block.id} data-preview-block-id={block.id} href={productUrl} target="_blank" rel="noopener noreferrer sponsored" onClick={() => recordLinkClick(block.id)} className={buttonClass} style={getCustomLinkStyle(block)}>
                       <span className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-full bg-black/5">{affiliateImageUrl ? <img src={affiliateImageUrl} alt={block.title} loading="lazy" decoding="async" className="h-full w-full object-cover" /> : <ShoppingBag className="h-5 w-5 opacity-50" />}</span>
-                      <span className="min-w-0 flex-1 text-center"><span className="block truncate text-[15px] font-bold">{block.title || (store.language === 'ko' ? '추천 상품' : 'Recommended product')}</span>{formattedPrice && <span className="mt-0.5 block text-xs font-semibold opacity-65">{formattedPrice}</span>}</span>
+                      <span className="min-w-0 flex-1 text-center"><span className="block line-clamp-2 whitespace-normal text-[15px] font-bold leading-tight">{block.title || (store.language === 'ko' ? '추천 상품' : 'Recommended product')}</span>{formattedPrice && <span className="mt-0.5 block text-xs font-semibold opacity-65">{formattedPrice}</span>}</span>
                       <ExternalLink className="h-4 w-4 shrink-0 opacity-45" />
                     </a>
                   );
@@ -2100,7 +2206,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 return (
                   <a key={block.id} data-preview-block-id={block.id} href={productUrl} target="_blank" rel="noopener noreferrer sponsored" onClick={() => recordLinkClick(block.id)} className={clsx(buttonClass, "group !block overflow-hidden !p-0 text-left")} style={getCustomCardStyle(block)}>
                     <div className="aspect-[16/10] w-full overflow-hidden bg-black/5">{affiliateImageUrl ? <img src={affiliateImageUrl} alt={block.title} loading="lazy" decoding="async" className="h-full w-full object-cover transition duration-200 group-hover:scale-[1.02]" /> : <div className="flex h-full items-center justify-center"><ShoppingBag className="h-10 w-10 opacity-30" /></div>}</div>
-                    <div className="flex items-center gap-3 p-4"><div className="min-w-0 flex-1"><p className="truncate text-[15px] font-extrabold">{block.title || (store.language === 'ko' ? '추천 상품' : 'Recommended product')}</p>{formattedPrice && <p className="mt-1 text-sm font-bold opacity-70">{formattedPrice}</p>}</div><ExternalLink className="h-5 w-5 shrink-0 opacity-50 transition group-hover:opacity-100" /></div>
+                    <div className="flex items-center gap-3 p-4"><div className="min-w-0 flex-1"><p className="line-clamp-2 whitespace-normal text-[15px] font-extrabold leading-tight">{block.title || (store.language === 'ko' ? '추천 상품' : 'Recommended product')}</p>{formattedPrice && <p className="mt-1 text-sm font-bold opacity-70">{formattedPrice}</p>}</div><ExternalLink className="h-5 w-5 shrink-0 opacity-50 transition group-hover:opacity-100" /></div>
                   </a>
                 );
               }
@@ -2112,14 +2218,14 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   return (
                     <button key={block.id} data-preview-block-id={block.id} type="button" onClick={(event) => handleOpenMap(event, block)} className={buttonClass} style={getCustomLinkStyle(block)}>
                       <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-black/5"><MapPin className="h-5 w-5" /></span>
-                      <span className="min-w-0 flex-1 text-center"><span className="block truncate text-[15px] font-bold">{block.title || (store.language === 'ko' ? '오시는 길' : 'Location')}</span><span className="mt-0.5 block truncate text-xs font-medium opacity-65">{mapQuery}</span></span>
+                      <span className="min-w-0 flex-1 text-center"><span className="block line-clamp-2 whitespace-normal text-[15px] font-bold leading-tight">{block.title || (store.language === 'ko' ? '오시는 길' : 'Location')}</span><span className="mt-0.5 block truncate text-xs font-medium opacity-65">{mapQuery}</span></span>
                     </button>
                   );
                 }
                 return (
                   <button key={block.id} data-preview-block-id={block.id} type="button" onClick={(event) => handleOpenMap(event, block)} className={clsx(buttonClass, "group !block overflow-hidden !p-0 text-left")} style={getCustomCardStyle(block)}>
                     <MapIllustration className="h-36 w-full transition duration-300 group-hover:scale-[1.02]" />
-                    <span className="flex items-center gap-3 p-4"><MapPin className="h-5 w-5 shrink-0" /><span className="min-w-0 flex-1"><span className="block truncate text-[15px] font-bold">{block.title || (store.language === 'ko' ? '지도에서 보기' : 'View map')}</span><span className="mt-0.5 block truncate text-xs font-medium opacity-65">{mapQuery}</span></span></span>
+                    <span className="flex items-center gap-3 p-4"><MapPin className="h-5 w-5 shrink-0" /><span className="min-w-0 flex-1"><span className="block line-clamp-2 whitespace-normal text-[15px] font-bold leading-tight">{block.title || (store.language === 'ko' ? '지도에서 보기' : 'View map')}</span><span className="mt-0.5 block truncate text-xs font-medium opacity-65">{mapQuery}</span></span></span>
                   </button>
                 );
               }
@@ -2146,7 +2252,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 const formattedOriginalPrice = hasDiscount && firstProduct
                   ? `${new Intl.NumberFormat(store.language === 'ko' ? 'ko-KR' : 'en-US').format(firstProduct.price)}${store.language === 'ko' ? '원' : ' KRW'}`
                   : '';
-                const salesTitle = (salesConfig?.mainText || block.title || "실물 상품 판매").replace(/^[🛍️\s]+/u, "");
+                const salesTitle = (salesConfig?.mainText || block.title || "실물 상품 판매").replace(/^(?:🛍️|\s)+/u, "");
                 const SalesProductIcon = salesConfig?.salesType === 'digital_file' ? FileDown : ShoppingBag;
 
                 if (firstProduct || salesConfig?.image) {
@@ -2284,7 +2390,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                       )}
                     </span>
                     <span className="image-card-caption relative flex min-h-14 items-center justify-center px-12 py-3">
-                      <span className="w-full truncate text-center text-[15px] font-bold">{getPreviewLinkTitle(block) || '링크 제목'}</span>
+                      <span className="w-full line-clamp-2 whitespace-normal text-center text-[15px] font-bold leading-tight">{getPreviewLinkTitle(block) || '링크 제목'}</span>
                     </span>
                   </a>
                   <button type="button" onClick={(event) => handleOpenShareModal(event, block)} className="absolute bottom-1.5 right-2 z-10 flex h-11 w-11 items-center justify-center rounded-full transition hover:bg-black/10" aria-label={`${block.title || '링크'} 공유`} title="링크 공유">
@@ -2324,7 +2430,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                       )}
                     </div>
                   )}
-                  <span className="pointer-events-none absolute inset-x-16 top-1/2 -translate-y-1/2 truncate text-center font-bold text-[15px]">
+                  <span className="pointer-events-none absolute inset-x-16 top-1/2 line-clamp-2 -translate-y-1/2 whitespace-normal text-center font-bold leading-tight text-[15px]">
                     {getPreviewLinkTitle(block) || "링크 제목"}
                   </span>
                 </a>
@@ -2340,6 +2446,11 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 </div>
               );
             })}
+            {normalizedPageSearchQuery && visibleSearchResultCount === 0 && (
+              <div className={clsx("rounded-2xl border border-current/15 px-5 py-8 text-center text-sm font-semibold opacity-65", textClass)}>
+                {store.language === "ko" ? `“${pageSearchQuery.trim()}” 검색 결과가 없습니다.` : `No results for “${pageSearchQuery.trim()}”.`}
+              </div>
+            )}
             {visibleCustomLinks.length === 0 && (
               <div
                 className={clsx(
@@ -2498,7 +2609,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
           <div
             className={clsx(
               isPublic ? "fixed" : "absolute",
-              "z-[9999] flex w-[132px] items-center justify-center gap-1 rounded-2xl border border-gray-200 bg-white p-1.5 text-gray-700 shadow-2xl",
+              "z-[9999] flex w-[156px] items-center justify-center gap-1 rounded-2xl border border-gray-200 bg-white p-1.5 text-gray-700 shadow-2xl",
             )}
             style={{ top: shareModalItem.top, left: shareModalItem.left }}
             role="menu"
@@ -2508,7 +2619,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
               type="button"
               title="링크 복사"
               aria-label="링크 복사"
-              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl transition hover:bg-gray-100 hover:text-black"
+              className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl outline-none transition hover:bg-gray-100 hover:text-black focus-visible:ring-2 focus-visible:ring-gray-900 focus-visible:ring-inset"
               onClick={() => {
                 const rawUrl = shareModalItem.url || shareUrl;
                 const fullUrl = /^https?:\/\//.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
@@ -2517,13 +2628,13 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 setTimeout(() => setLinkCopied(false), 1600);
               }}
             >
-              {linkCopied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+              {linkCopied ? <Check aria-hidden="true" className="h-4 w-4" /> : <Copy aria-hidden="true" className="h-4 w-4" />}
             </button>
             <button
               type="button"
               title="공유"
               aria-label="공유"
-              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl transition hover:bg-gray-100 hover:text-black"
+              className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl outline-none transition hover:bg-gray-100 hover:text-black focus-visible:ring-2 focus-visible:ring-gray-900 focus-visible:ring-inset"
               onClick={() => {
                 const rawUrl = shareModalItem.url || shareUrl;
                 const fullUrl = /^https?:\/\//.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
@@ -2535,13 +2646,13 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 setShareModalItem(null);
               }}
             >
-              <Share2 className="h-4 w-4" />
+              <Share2 aria-hidden="true" className="h-4 w-4" />
             </button>
             <button
               type="button"
               title="새 탭에서 열기"
               aria-label="새 탭에서 열기"
-              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl transition hover:bg-gray-100 hover:text-black"
+              className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl outline-none transition hover:bg-gray-100 hover:text-black focus-visible:ring-2 focus-visible:ring-gray-900 focus-visible:ring-inset"
               onClick={() => {
                 const rawUrl = shareModalItem.url || shareUrl;
                 const fullUrl = /^https?:\/\//.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
@@ -2549,7 +2660,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 setShareModalItem(null);
               }}
             >
-              <ExternalLink className="h-4 w-4" />
+              <ExternalLink aria-hidden="true" className="h-4 w-4" />
             </button>
           </div>
         </>,

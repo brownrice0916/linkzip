@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   sendPasswordResetEmail,
@@ -56,6 +56,8 @@ import {
   parkAuthError,
   takeParkedAuthError,
 } from "../constants/authFlow";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
+import { createE2EAccount, isE2ERuntime, loginE2EAccount } from "../lib/e2eRuntime";
 
 type SignupProvider = 'google' | 'kakao' | 'naver';
 type LoginFeedback = { kind: 'account-not-found' | 'error'; title: string; description: string } | null;
@@ -136,6 +138,8 @@ const Landing = ({ authMode }: LandingProps) => {
   const [emailLoginMessage, setEmailLoginMessage] = useState('');
   const [loginFeedback, setLoginFeedback] = useState<LoginFeedback>(null);
   const authLaunchRef = useRef(false);
+  const inviteDialogRef = useRef<HTMLElement>(null);
+  const loginDialogRef = useRef<HTMLElement>(null);
   const [signedInDestination, setSignedInDestination] = useState('/admin');
   const [isGoogleRedirectPending, setIsGoogleRedirectPending] = useState(
     () => sessionStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY) === '1',
@@ -364,7 +368,7 @@ const Landing = ({ authMode }: LandingProps) => {
     setInviteError('');
     setInviteCheckBusy(true);
     try {
-      await validateBetaInvite(code);
+      if (!isE2ERuntime) await validateBetaInvite(code);
       setInviteCode(code.toUpperCase());
       setSignupStep(2);
     } catch (error) {
@@ -432,7 +436,7 @@ const Landing = ({ authMode }: LandingProps) => {
     setEmailSignupMessage('');
     setEmailAuthBusy(true);
     try {
-      await requestEmailSignupCode({ email, inviteCode: code });
+      if (!isE2ERuntime) await requestEmailSignupCode({ email, inviteCode: code });
       setSignupVerificationCode('');
       setEmailSignupMessage('6자리 인증코드를 보냈어요. 10분 안에 입력해주세요.');
       setSignupStep(3);
@@ -453,6 +457,17 @@ const Landing = ({ authMode }: LandingProps) => {
     setEmailAuthBusy(true);
     sessionStorage.setItem(EMAIL_SIGNUP_PENDING_KEY, '1');
     try {
+      if (isE2ERuntime) {
+        // The E2E account is already verified when it is created. Clear the
+        // production-only signup guard before dispatching the synthetic auth
+        // event, otherwise App can race with this handler and discard the
+        // authenticated user before the /admin navigation.
+        sessionStorage.removeItem(EMAIL_SIGNUP_PENDING_KEY);
+        const user = createE2EAccount(email, signupPassword);
+        const resolved = await getUserByUid(user.uid);
+        navigate(isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding');
+        return;
+      }
       await completeEmailSignup({
         email,
         password: signupPassword,
@@ -480,6 +495,16 @@ const Landing = ({ authMode }: LandingProps) => {
     setEmailAuthBusy(true);
     sessionStorage.setItem(EMAIL_SIGNUP_PENDING_KEY, '1');
     try {
+      if (isE2ERuntime) {
+        // The synthetic auth event is synchronous. Clear the production-only
+        // signup guard before dispatching it so App records the authenticated
+        // user before the protected-route navigation runs.
+        sessionStorage.removeItem(EMAIL_SIGNUP_PENDING_KEY);
+        const user = loginE2EAccount(email, loginPassword);
+        const resolved = await getUserByUid(user.uid);
+        navigate(isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding');
+        return;
+      }
       const credential = await signInWithEmailAndPassword(auth, email, loginPassword);
       if (!credential.user.emailVerified) {
         await firebaseSignOut(auth);
@@ -537,14 +562,21 @@ const Landing = ({ authMode }: LandingProps) => {
     navigate('/signup');
   };
 
-  const closeLogin = () => {
+  const closeLogin = useCallback(() => {
     sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
     setIsLoginOpen(false);
     setLoginFeedback(null);
     setEmailLoginMessage('');
     setLoginProvider(null);
     authLaunchRef.current = false;
-  };
+  }, []);
+
+  const closeInvite = useCallback(() => {
+    if (!isJoining) setIsInviteOpen(false);
+  }, [isJoining]);
+
+  useModalFocusTrap(isInviteOpen && !user?.uid, inviteDialogRef, closeInvite);
+  useModalFocusTrap(isLoginOpen && !user?.uid, loginDialogRef, closeLogin);
 
   const openSignupFromLogin = () => {
     sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
@@ -606,15 +638,17 @@ const Landing = ({ authMode }: LandingProps) => {
             {isLoginPage ? (
               <>
                 {loginFeedback && (
-                  <div className={`mt-5 rounded-2xl border-2 p-4 ${loginFeedback.kind === 'account-not-found' ? 'border-[#171714] bg-[#fff2c7]' : 'border-[#efb1a2] bg-[#fff0ec]'}`}>
+                  <div role="alert" aria-live="assertive" className={`mt-5 rounded-2xl border-2 p-4 ${loginFeedback.kind === 'account-not-found' ? 'border-[#171714] bg-[#fff2c7]' : 'border-[#efb1a2] bg-[#fff0ec]'}`}>
                     <p className="text-sm font-black">{loginFeedback.title}</p>
                     <p className="mt-1 text-xs font-semibold leading-5 text-gray-600">{loginFeedback.description}</p>
                   </div>
                 )}
-                {emailLoginMessage && <p className="mt-5 rounded-xl bg-[#eef8e9] px-3 py-2 text-xs font-bold leading-relaxed text-[#315c2c]">{emailLoginMessage}</p>}
+                {emailLoginMessage && <p id="login-form-feedback" role="alert" aria-live="assertive" className="mt-5 rounded-xl bg-[#eef8e9] px-3 py-2 text-xs font-bold leading-relaxed text-[#315c2c]">{emailLoginMessage}</p>}
                 <div className="mt-6 grid gap-3">
-                  <input type="email" name="linkzip-login-email" value={loginEmail} onChange={(event) => setLoginEmail(event.target.value)} autoComplete="off" spellCheck={false} placeholder="이메일" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
-                  <input type="password" name="linkzip-login-password" value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailLogin(); }} autoComplete="new-password" placeholder="비밀번호" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
+                  <label htmlFor="linkzip-login-email" className="text-xs font-black text-gray-700">이메일</label>
+                  <input id="linkzip-login-email" type="email" name="linkzip-login-email" value={loginEmail} onChange={(event) => setLoginEmail(event.target.value)} autoComplete="username" spellCheck={false} placeholder="name@example.com" aria-invalid={Boolean(emailLoginMessage || loginFeedback)} aria-describedby={emailLoginMessage ? 'login-form-feedback' : undefined} className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
+                  <label htmlFor="linkzip-login-password" className="text-xs font-black text-gray-700">비밀번호</label>
+                  <input id="linkzip-login-password" type="password" name="linkzip-login-password" value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailLogin(); }} autoComplete="current-password" placeholder="비밀번호" aria-invalid={Boolean(emailLoginMessage || loginFeedback)} aria-describedby={emailLoginMessage ? 'login-form-feedback' : undefined} className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
                   <button type="button" onClick={() => void handleEmailLogin()} disabled={emailAuthBusy} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{emailAuthBusy && <Loader2 className="h-4 w-4 animate-spin" />} 이메일로 로그인</button>
                   <div className="flex justify-center text-xs font-black text-gray-500">
                     <button type="button" onClick={() => void handlePasswordReset()} disabled={emailAuthBusy} className="cursor-pointer underline underline-offset-2">비밀번호를 잊으셨나요?</button>
@@ -629,7 +663,7 @@ const Landing = ({ authMode }: LandingProps) => {
                       <input value={inviteCode} onChange={(event) => { setInviteCode(formatInviteCode(event.target.value)); setInviteError(''); }} onKeyDown={(event) => { if (event.key === 'Enter') void handleInviteCodeCheck(); }} autoComplete="off" autoFocus maxLength={14} placeholder="XX-XXXXX-XXXXX" aria-label="초대코드" className="min-w-0 flex-1 bg-transparent py-3.5 text-base font-black uppercase tracking-wider outline-none" />
                     </span>
                   </label>
-                  {inviteError && <p className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
+                  {inviteError && <p role="alert" aria-live="assertive" className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
                   <button type="button" onClick={() => void handleInviteCodeCheck()} disabled={inviteCheckBusy} className="mt-4 flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{inviteCheckBusy && <Loader2 className="h-4 w-4 animate-spin" />} 초대코드 확인</button>
                   <p className="mt-3 text-center text-xs font-semibold leading-5 text-gray-500">코드 확인 후 계정을 만들 수 있어요.</p>
                 </div>
@@ -639,11 +673,13 @@ const Landing = ({ authMode }: LandingProps) => {
                     <div><p className="text-[10px] font-black text-gray-500">확인된 초대코드</p><p className="mt-0.5 text-sm font-black tracking-wide">{inviteCode}</p></div>
                     <button type="button" onClick={() => { setSignupStep(1); setInviteError(''); }} disabled={isJoining} className="cursor-pointer text-xs font-black underline underline-offset-2">변경</button>
                   </div>
-                  {inviteError && <p className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
-                  {emailSignupMessage && <p className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold leading-relaxed text-emerald-700">{emailSignupMessage}</p>}
+                  {inviteError && <p role="alert" aria-live="assertive" className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
+                  {emailSignupMessage && <p role="status" aria-live="polite" className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold leading-relaxed text-emerald-700">{emailSignupMessage}</p>}
                   <div className="mt-4 grid gap-3">
-                    <input type="email" value={signupEmail} onChange={(event) => setSignupEmail(event.target.value)} autoComplete="email" placeholder="이메일" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
-                    <input type="password" value={signupPassword} onChange={(event) => setSignupPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailSignup(); }} autoComplete="new-password" placeholder="비밀번호 (8자 이상)" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
+                    <label htmlFor="linkzip-signup-email" className="text-xs font-black text-gray-700">이메일</label>
+                    <input id="linkzip-signup-email" type="email" value={signupEmail} onChange={(event) => setSignupEmail(event.target.value)} autoComplete="email" placeholder="name@example.com" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
+                    <label htmlFor="linkzip-signup-password" className="text-xs font-black text-gray-700">비밀번호 <span className="font-semibold text-gray-500">(8자 이상)</span></label>
+                    <input id="linkzip-signup-password" type="password" value={signupPassword} onChange={(event) => setSignupPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailSignup(); }} autoComplete="new-password" placeholder="8자 이상 입력" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
                     <label className="flex cursor-pointer items-start gap-2 text-xs font-bold leading-5 text-gray-600">
                       <input type="checkbox" checked={signupConsent} onChange={(event) => { setSignupConsent(event.target.checked); if (event.target.checked) setInviteError(''); }} className="mt-0.5 h-4 w-4 shrink-0 accent-[#171714]" />
                       <span><a href="/terms" target="_blank" rel="noreferrer" className="font-black underline underline-offset-2">이용약관</a>과 <a href="/privacy" target="_blank" rel="noreferrer" className="font-black underline underline-offset-2">개인정보처리방침</a>에 동의합니다. (필수)</span>
@@ -666,9 +702,10 @@ const Landing = ({ authMode }: LandingProps) => {
                   <span className="mx-auto flex h-20 w-20 rotate-[-3deg] items-center justify-center rounded-[24px] border-2 border-[#171714] bg-[#c9e8ff] shadow-[4px_4px_0_#171714]"><MailCheck className="h-9 w-9" /></span>
                   <h3 className="mt-7 text-2xl font-black tracking-[-.04em]">인증코드를 입력해주세요</h3>
                   <p className="mt-3 text-sm font-semibold leading-6 text-gray-600"><strong className="text-[#171714]">{signupEmail}</strong><br />메일로 보낸 6자리 코드는 10분 동안 유효해요.</p>
-                  {inviteError && <p className="mt-4 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
-                  {emailSignupMessage && <p className="mt-4 rounded-2xl bg-[#eef8e9] px-4 py-3 text-xs font-bold leading-5 text-[#315c2c]">{emailSignupMessage}</p>}
-                  <input value={signupVerificationCode} onChange={(event) => { setSignupVerificationCode(event.target.value.replace(/\D/g, '').slice(0, 6)); setInviteError(''); }} onKeyDown={(event) => { if (event.key === 'Enter') void handleCompleteEmailSignup(); }} inputMode="numeric" autoComplete="one-time-code" autoFocus maxLength={6} aria-label="이메일 인증코드" placeholder="000000" className="mt-5 w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-4 text-center text-2xl font-black tracking-[.35em] outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
+                  {inviteError && <p id="signup-verification-error" role="alert" aria-live="assertive" className="mt-4 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
+                  {emailSignupMessage && <p role="status" aria-live="polite" className="mt-4 rounded-2xl bg-[#eef8e9] px-4 py-3 text-xs font-bold leading-5 text-[#315c2c]">{emailSignupMessage}</p>}
+                  <label htmlFor="linkzip-signup-verification-code" className="mt-5 block text-xs font-black text-gray-700">이메일 인증코드</label>
+                  <input id="linkzip-signup-verification-code" value={signupVerificationCode} onChange={(event) => { setSignupVerificationCode(event.target.value.replace(/\D/g, '').slice(0, 6)); setInviteError(''); }} onKeyDown={(event) => { if (event.key === 'Enter') void handleCompleteEmailSignup(); }} inputMode="numeric" autoComplete="one-time-code" autoFocus maxLength={6} aria-invalid={Boolean(inviteError)} aria-describedby={inviteError ? 'signup-verification-error' : undefined} placeholder="000000" className="mt-2 w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-4 text-center text-2xl font-black tracking-[.35em] outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
                   <button type="button" onClick={() => void handleCompleteEmailSignup()} disabled={emailAuthBusy || signupVerificationCode.length !== 6} className="mt-3 flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{emailAuthBusy && <Loader2 className="h-4 w-4 animate-spin" />} 인증하고 가입 완료</button>
                   <div className="mt-4 flex items-center justify-center gap-4 text-xs font-black text-gray-500">
                     <button type="button" onClick={() => void handleEmailSignup()} disabled={emailAuthBusy} className="cursor-pointer underline underline-offset-2">인증코드 다시 받기</button>
@@ -945,21 +982,23 @@ const Landing = ({ authMode }: LandingProps) => {
       <BusinessFooter />
 
       {isInviteOpen && !user?.uid && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#171714]/65 p-4 backdrop-blur-sm" onClick={() => !isJoining && setIsInviteOpen(false)}>
-          <section role="dialog" aria-modal="true" aria-labelledby="invite-title" className="relative max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-[28px] border-2 border-[#171714] bg-[#fffdf8] p-7 text-left shadow-[8px_8px_0_#171714]" onClick={(event) => event.stopPropagation()}>
-            <button type="button" onClick={() => setIsInviteOpen(false)} disabled={isJoining} className="absolute right-4 top-4 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-black/5 hover:text-black disabled:cursor-not-allowed" aria-label="팝업 닫기"><X className="h-4 w-4" /></button>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#171714]/65 p-4 backdrop-blur-sm" onClick={closeInvite}>
+          <section ref={inviteDialogRef} role="dialog" aria-modal="true" aria-labelledby="invite-title" tabIndex={-1} className="relative max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-[28px] border-2 border-[#171714] bg-[#fffdf8] p-7 text-left shadow-[8px_8px_0_#171714]" onClick={(event) => event.stopPropagation()}>
+            <button type="button" onClick={closeInvite} disabled={isJoining} className="absolute right-4 top-4 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-black/5 hover:text-black disabled:cursor-not-allowed" aria-label="팝업 닫기"><X className="h-4 w-4" /></button>
             <span className="mb-5 flex h-14 w-14 rotate-[-4deg] items-center justify-center rounded-2xl border-2 border-[#171714] bg-[#d9ff67]"><KeyRound className="h-7 w-7" /></span>
             <h2 id="invite-title" className="text-xl font-black">비공개 베타 참여</h2>
             <p className="mt-2 text-sm font-medium leading-relaxed text-gray-500">초대받은 분만 새 계정을 만들 수 있어요. 전달받은 초대코드를 입력해주세요.</p>
             <label className="mt-6 block text-xs font-black text-gray-700">초대코드
               <input value={inviteCode} onChange={(event) => setInviteCode(event.target.value.toUpperCase())} onKeyDown={(event) => { if (event.key === 'Enter') void (showEmailSignup ? handleEmailSignup() : handleInviteSignup('google')); }} autoComplete="off" placeholder="LZ-XXXXX-XXXXX" className="mt-2 w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-black uppercase tracking-wider outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
             </label>
-            {inviteError && <p className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
-            {emailSignupMessage && <p className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold leading-relaxed text-emerald-700">{emailSignupMessage}</p>}
+            {inviteError && <p role="alert" aria-live="assertive" className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
+            {emailSignupMessage && <p role="status" aria-live="polite" className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold leading-relaxed text-emerald-700">{emailSignupMessage}</p>}
             {showEmailSignup ? (
               <div className="mt-5 grid gap-3">
-                <input type="email" value={signupEmail} onChange={(event) => setSignupEmail(event.target.value)} autoComplete="email" placeholder="이메일" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
-                <input type="password" value={signupPassword} onChange={(event) => setSignupPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailSignup(); }} autoComplete="new-password" placeholder="비밀번호 (8자 이상)" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
+                <label htmlFor="linkzip-modal-signup-email" className="text-xs font-black text-gray-700">이메일</label>
+                <input id="linkzip-modal-signup-email" type="email" value={signupEmail} onChange={(event) => setSignupEmail(event.target.value)} autoComplete="email" placeholder="name@example.com" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
+                <label htmlFor="linkzip-modal-signup-password" className="text-xs font-black text-gray-700">비밀번호 <span className="font-semibold text-gray-500">(8자 이상)</span></label>
+                <input id="linkzip-modal-signup-password" type="password" value={signupPassword} onChange={(event) => setSignupPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailSignup(); }} autoComplete="new-password" placeholder="8자 이상 입력" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
                 <label className="flex cursor-pointer items-start gap-2 text-xs font-bold leading-5 text-gray-600">
                   <input type="checkbox" checked={signupConsent} onChange={(event) => setSignupConsent(event.target.checked)} className="mt-0.5 h-4 w-4 accent-[#171714]" />
                   <span><a href="/terms" target="_blank" rel="noreferrer" className="underline">이용약관</a>과 <a href="/privacy" target="_blank" rel="noreferrer" className="underline">개인정보처리방침</a>에 동의합니다. (필수)</span>
@@ -992,20 +1031,22 @@ const Landing = ({ authMode }: LandingProps) => {
 
       {isLoginOpen && !user?.uid && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#171714]/65 p-4 backdrop-blur-sm" onClick={closeLogin}>
-          <section role="dialog" aria-modal="true" aria-labelledby="login-title" className="relative max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-[28px] border-2 border-[#171714] bg-[#fffdf8] p-7 text-left shadow-[8px_8px_0_#171714]" onClick={(event) => event.stopPropagation()}>
+          <section ref={loginDialogRef} role="dialog" aria-modal="true" aria-labelledby="login-title" tabIndex={-1} className="relative max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-[28px] border-2 border-[#171714] bg-[#fffdf8] p-7 text-left shadow-[8px_8px_0_#171714]" onClick={(event) => event.stopPropagation()}>
             <button type="button" onClick={closeLogin} className="absolute right-4 top-4 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-black/5 hover:text-black" aria-label="로그인 창 닫기"><X className="h-4 w-4" /></button>
             <LinkZipLogo markClassName="h-14 w-14 rotate-[-4deg]" showText={false} />
             <h2 id="login-title" className="mt-5 text-xl font-black">로그인</h2>
                   <p className="mt-2 text-sm font-medium text-gray-500">이메일 또는 SNS 계정으로 로그인해주세요.</p>
-            {loginFeedback && <div className={`mt-4 rounded-2xl border-2 p-4 ${loginFeedback.kind === 'account-not-found' ? 'border-[#171714] bg-[#fff2c7]' : 'border-[#efb1a2] bg-[#fff0ec]'}`}>
+            {loginFeedback && <div role="alert" aria-live="assertive" className={`mt-4 rounded-2xl border-2 p-4 ${loginFeedback.kind === 'account-not-found' ? 'border-[#171714] bg-[#fff2c7]' : 'border-[#efb1a2] bg-[#fff0ec]'}`}>
               <p className="text-sm font-black text-[#171714]">{loginFeedback.title}</p>
               <p className="mt-1 text-xs font-semibold leading-5 text-gray-600">{loginFeedback.description}</p>
               {loginFeedback.kind === 'account-not-found' && <button type="button" onClick={openSignupFromLogin} className="mt-3 w-full cursor-pointer rounded-xl bg-[#171714] px-4 py-3 text-sm font-black text-white">회원가입하기</button>}
             </div>}
-            {emailLoginMessage && <p className="mt-4 rounded-xl bg-[#eef8e9] px-3 py-2 text-xs font-bold leading-relaxed text-[#315c2c]">{emailLoginMessage}</p>}
+            {emailLoginMessage && <p id="modal-login-feedback" role="alert" aria-live="assertive" className="mt-4 rounded-xl bg-[#eef8e9] px-3 py-2 text-xs font-bold leading-relaxed text-[#315c2c]">{emailLoginMessage}</p>}
             {showEmailLogin ? <div className="mt-6 grid gap-3">
-              <input type="email" name="linkzip-modal-login-email" value={loginEmail} onChange={(event) => setLoginEmail(event.target.value)} autoComplete="off" spellCheck={false} placeholder="이메일" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
-              <input type="password" name="linkzip-modal-login-password" value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailLogin(); }} autoComplete="new-password" placeholder="비밀번호" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
+              <label htmlFor="linkzip-modal-login-email" className="text-xs font-black text-gray-700">이메일</label>
+              <input id="linkzip-modal-login-email" type="email" name="linkzip-modal-login-email" value={loginEmail} onChange={(event) => setLoginEmail(event.target.value)} autoComplete="username" spellCheck={false} placeholder="name@example.com" aria-invalid={Boolean(emailLoginMessage || loginFeedback)} aria-describedby={emailLoginMessage ? 'modal-login-feedback' : undefined} className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
+              <label htmlFor="linkzip-modal-login-password" className="text-xs font-black text-gray-700">비밀번호</label>
+              <input id="linkzip-modal-login-password" type="password" name="linkzip-modal-login-password" value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailLogin(); }} autoComplete="current-password" placeholder="비밀번호" aria-invalid={Boolean(emailLoginMessage || loginFeedback)} aria-describedby={emailLoginMessage ? 'modal-login-feedback' : undefined} className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
               <button type="button" onClick={() => void handleEmailLogin()} disabled={emailAuthBusy} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white disabled:cursor-wait disabled:opacity-60">{emailAuthBusy && <Loader2 className="h-4 w-4 animate-spin" />} 이메일로 로그인</button>
               <div className="flex justify-center text-xs font-black text-gray-500">
                 <button type="button" onClick={() => void handlePasswordReset()} disabled={emailAuthBusy} className="cursor-pointer underline underline-offset-2">비밀번호를 잊으셨나요?</button>

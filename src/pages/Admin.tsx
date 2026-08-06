@@ -23,7 +23,10 @@ import {
   Sparkles,
   LayoutGrid,
   House,
-  Crown
+  Crown,
+  LoaderCircle,
+  Type,
+  ShoppingBag,
 } from "lucide-react";
 import { logout } from "../lib/firebase";
 import clsx from "clsx";
@@ -32,6 +35,7 @@ import { saveUserProfilesData } from "../services/userService";
 import { deleteOwnedProfileImage } from "../services/storageService";
 import AdminProfilesHome from "../components/admin/AdminProfilesHome";
 import { entitlementsForPlan, isAdvancedProfileLayout, isAdvancedTheme } from "../domain/membershipPlans";
+import { hasSalesProducts as profileHasSalesProducts } from "../domain/salesVisibility";
 import { isPremiumDesignFont } from "../domain/designFonts";
 import PanelUpgradePromptHost, { requestPanelUpgradePrompt } from "../components/PanelUpgradePrompt";
 import { confirmInPage } from "../utils/confirmInPage";
@@ -41,10 +45,11 @@ const ProfileEditor = lazy(() => import("../components/admin/ProfileEditor"));
 const AppearanceEditor = lazy(() => import("../components/admin/AppearanceEditor"));
 const SettingsEditor = lazy(() => import("../components/admin/SettingsEditor"));
 const GrowthEditor = lazy(() => import("../components/admin/GrowthEditor"));
+const StoreSalesDashboard = lazy(() => import("../components/admin/StoreSalesDashboard"));
 const AnalyticsEditor = lazy(() => import("../components/admin/AnalyticsEditor").then((module) => ({ default: module.AnalyticsEditor })));
 const MarketingEditor = lazy(() => import("../components/admin/MarketingEditor").then((module) => ({ default: module.MarketingEditor })));
 
-type TabType = "links" | "profile" | "appearance" | "analytics" | "marketing" | "automation" | "settings" | "plan";
+type TabType = "links" | "profile" | "appearance" | "analytics" | "sales" | "marketing" | "automation" | "settings" | "plan";
 type TargetAction = TabType | "home" | "logout" | null;
 
 const resolveAdminTab = (urlTab?: string): TabType => {
@@ -53,6 +58,7 @@ const resolveAdminTab = (urlTab?: string): TabType => {
   if (tab === 'header' || tab === 'profile') return 'profile';
   if (tab === 'design' || tab === 'appearance') return 'appearance';
   if (tab === 'analyze' || tab === 'analytics') return 'analytics';
+  if (tab === 'sales' || tab === 'orders' || tab === 'commerce') return 'sales';
   if (tab === 'marketing' || tab === 'dm') return 'marketing';
   if (tab === 'growth' || tab === 'automation') return 'automation';
   if (tab === 'settings') return 'settings';
@@ -75,7 +81,7 @@ const Admin = () => {
   const [saveError, setSaveError] = useState('');
   const [isSaveConfirmationVisible, setIsSaveConfirmationVisible] = useState(false);
   const [isMobileEditorOpen, setIsMobileEditorOpen] = useState(true);
-  const [activeAppearanceView, setActiveAppearanceView] = useState<'main' | 'theme' | 'buttons' | 'colors' | 'stickers'>('main');
+  const [activeAppearanceView, setActiveAppearanceView] = useState<'main' | 'profile' | 'theme' | 'buttons' | 'colors' | 'typography' | 'stickers'>('main');
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
   const [sheetDragOffset, setSheetDragOffset] = useState(0);
   const sheetPointerStartY = useRef<number | null>(null);
@@ -88,8 +94,8 @@ const Admin = () => {
   const mobileAccountMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (state.language !== 'ko') state.setLanguage('ko');
-  }, [state.language, state.setLanguage]);
+    if (state.language !== 'ko') useStore.getState().setLanguage('ko');
+  }, [state.language]);
 
   useEffect(() => () => {
     if (saveConfirmationTimerRef.current !== null) {
@@ -99,7 +105,7 @@ const Admin = () => {
 
   useEffect(() => {
     const syncAppearanceView = (event: Event) => {
-      const view = (event as CustomEvent<'main' | 'theme' | 'buttons' | 'colors' | 'stickers'>).detail;
+      const view = (event as CustomEvent<'main' | 'profile' | 'theme' | 'buttons' | 'colors' | 'typography' | 'stickers'>).detail;
       if (view) setActiveAppearanceView(view);
     };
     window.addEventListener('linkzip:appearance-view-changed', syncAppearanceView);
@@ -121,7 +127,7 @@ const Admin = () => {
   useEffect(() => {
     const nextTab = resolveAdminTab(urlTab);
     setActiveTab(nextTab);
-    if (nextTab === 'links' || nextTab === 'analytics' || nextTab === 'automation' || nextTab === 'settings') {
+    if (nextTab === 'links' || nextTab === 'analytics' || nextTab === 'sales' || nextTab === 'automation' || nextTab === 'settings') {
       setIsMobileEditorOpen(true);
     }
     if (nextTab === 'appearance') {
@@ -137,8 +143,13 @@ const Admin = () => {
 
   const username = state.profile.username || "preview";
   const profileUrl = `${window.location.origin}/${username}`;
+  const hasSalesProducts = profileHasSalesProducts(state.profile, state.customLinks);
   const hasManualEditActions = activeTab === "profile" || activeTab === "appearance";
-  const usesMobileStandalonePage = activeTab === "links" || activeTab === "analytics" || activeTab === "automation" || activeTab === "settings";
+  const usesMobileStandalonePage = activeTab === "links" || activeTab === "analytics" || activeTab === "sales" || activeTab === "automation" || activeTab === "settings";
+
+  useEffect(() => {
+    if (activeTab === 'sales' && !hasSalesProducts) navigate('/admin/content', { replace: true });
+  }, [activeTab, hasSalesProducts, navigate]);
 
   // Prevent browser refresh/close if unsaved changes exist
   useEffect(() => {
@@ -197,6 +208,12 @@ const Admin = () => {
     const lockedBackgroundImage = !currentEntitlements.canUseAdvancedDesign
       && Boolean(state.backgroundImageUrl)
       && state.backgroundImageUrl !== savedDesign?.backgroundImageUrl;
+    const lockedBackgroundPattern = !currentEntitlements.canUseAdvancedDesign
+      && state.backgroundStyle === 'pattern'
+      && state.backgroundStyle !== savedDesign?.backgroundStyle;
+    const lockedBackgroundVideo = !currentEntitlements.canUseAdvancedDesign
+      && Boolean(state.backgroundVideoUrl)
+      && state.backgroundVideoUrl !== savedDesign?.backgroundVideoUrl;
     const savedAnimatedStickerCounts = (savedDesign?.stickers || [])
       .filter((item) => item.animated)
       .reduce<Record<string, number>>((counts, item) => ({ ...counts, [item.value]: (counts[item.value] || 0) + 1 }), {});
@@ -210,7 +227,9 @@ const Admin = () => {
       lockedAdvancedTheme ? '고급 테마' : '',
       lockedProfileLayout ? '히어로·배너 레이아웃' : '',
       lockedPageFont || lockedTitleFont ? '고급 글꼴' : '',
+      lockedBackgroundPattern ? '벽지 배경' : '',
       lockedBackgroundImage ? '직접 업로드한 배경 이미지' : '',
+      lockedBackgroundVideo ? '배경 영상' : '',
       lockedAnimatedSticker ? '움직이는 스티커' : '',
     ].filter(Boolean);
   };
@@ -255,7 +274,7 @@ const Admin = () => {
           alimtalkSettings: latestState.alimtalkSettings,
           pageViews: latestState.pageViews,
         });
-        const usedProfileImages = new Set(latestState.profileWorkspaces.flatMap((workspace) => [workspace.profile.avatarUrl, workspace.profile.bannerUrl, workspace.profile.logoUrl, workspace.design.backgroundImageUrl].filter(Boolean) as string[]));
+        const usedProfileImages = new Set(latestState.profileWorkspaces.flatMap((workspace) => [workspace.profile.avatarUrl, workspace.profile.bannerUrl, workspace.profile.logoUrl, workspace.design.backgroundImageUrl, workspace.design.backgroundVideoUrl].filter(Boolean) as string[]));
         await Promise.all([
           deleteOwnedProfileImage(previousProfile?.avatarUrl, latestState.user.uid, usedProfileImages),
           deleteOwnedProfileImage(previousProfile?.bannerUrl, latestState.user.uid, usedProfileImages),
@@ -355,6 +374,7 @@ const Admin = () => {
       target === "profile" ||
       target === "appearance" ||
       target === "analytics" ||
+      target === "sales" ||
       target === "marketing" ||
       target === "automation" ||
       target === "settings" ||
@@ -366,6 +386,7 @@ const Admin = () => {
         : target === 'profile' ? 'header'
         : target === 'appearance' ? 'design'
         : target === 'analytics' ? 'analyze'
+        : target === 'sales' ? 'sales'
         : target === 'marketing' ? 'marketing'
         : target === 'automation' ? 'growth'
         : target === 'plan' ? 'plan'
@@ -397,7 +418,7 @@ const Admin = () => {
     setSheetDragOffset(0);
   };
 
-  const openAppearanceView = (view: 'theme' | 'colors' | 'buttons' | 'stickers') => {
+  const openAppearanceView = (view: 'profile' | 'theme' | 'colors' | 'typography' | 'buttons' | 'stickers') => {
     setActiveAppearanceView(view);
     setIsMobileEditorOpen(true);
     window.dispatchEvent(new CustomEvent('linkzip:appearance-view', { detail: view }));
@@ -458,19 +479,6 @@ const Admin = () => {
           </button>
 
           <button
-            onClick={() => requestNavigation("profile")}
-            className={clsx(
-              "flex flex-col items-center gap-1 p-2.5 rounded-2xl transition-all w-full cursor-pointer",
-              activeTab === "profile"
-                ? "bg-gray-950 text-white"
-                : "text-gray-500 hover:bg-gray-100 hover:text-black"
-            )}
-          >
-            <UserIcon className="w-5 h-5" />
-            <span className="text-[10px] font-bold">{t("navProfile", state.language)}</span>
-          </button>
-
-          <button
             onClick={() => requestNavigation("appearance")}
             className={clsx(
               "flex flex-col items-center gap-1 p-2.5 rounded-2xl transition-all w-full cursor-pointer",
@@ -495,6 +503,19 @@ const Admin = () => {
             <BarChart3 className="w-5 h-5" />
             <span className="text-[10px] font-bold">{t("navAnalytics", state.language)}</span>
           </button>
+
+          {hasSalesProducts && <button
+            onClick={() => requestNavigation("sales")}
+            className={clsx(
+              "flex flex-col items-center gap-1 p-2.5 rounded-2xl transition-all w-full cursor-pointer",
+              activeTab === "sales"
+                ? "bg-gray-950 text-white"
+                : "text-gray-500 hover:bg-gray-100 hover:text-black"
+            )}
+          >
+            <ShoppingBag className="w-5 h-5" />
+            <span className="text-[10px] font-bold">{state.language === 'ko' ? '판매' : 'Sales'}</span>
+          </button>}
 
           <button
             onClick={() => requestNavigation("marketing")}
@@ -533,7 +554,9 @@ const Admin = () => {
             <button type="button" onClick={state.undo} disabled={state.undoStack.length === 0} className="mobile-toolbar-icon" aria-label="실행 취소"><Undo2 /></button>
             <button type="button" onClick={state.redo} disabled={state.redoStack.length === 0} className="mobile-toolbar-icon" aria-label="다시 실행"><Redo2 /></button>
             <button type="button" onClick={() => state.isDirty && state.cancelChanges()} disabled={!state.isDirty} className="mobile-toolbar-cancel">{t("cancel", state.language)}</button>
-            <button type="button" onClick={() => void handleManualSave(true)} disabled={!state.isDirty || isSaving} className="mobile-toolbar-save">{t("save", state.language)}</button>
+            <button type="button" onClick={() => void handleManualSave(true)} disabled={!state.isDirty || isSaving} className="mobile-toolbar-save" aria-live="polite">
+              {isSaving ? <><LoaderCircle className="animate-spin" />{state.language === 'ko' ? '저장 중' : 'Saving'}</> : isSaveConfirmationVisible && !state.isDirty ? <><Check />{state.language === 'ko' ? '저장 완료' : 'Saved'}</> : t("save", state.language)}
+            </button>
           </>}
           {activeTab !== 'appearance' && <div ref={mobileAccountMenuRef} className="mobile-toolbar-account relative">
             <button type="button" onClick={() => setIsAccountMenuOpen((open) => !open)} className="mobile-toolbar-avatar" aria-label={state.language === 'ko' ? '계정 메뉴 열기' : 'Open account menu'} aria-expanded={isAccountMenuOpen}>
@@ -556,7 +579,8 @@ const Admin = () => {
       </div>
 
       {/* Main Workspace Area */}
-      <div className={clsx("admin-main-panel col-start-2 row-start-2 min-w-[700px] min-h-0 flex flex-col bg-[#F6F6F4] rounded-[24px] border border-gray-200 overflow-hidden shadow-[0_16px_40px_rgba(15,23,42,0.08)]", !isMobileEditorOpen && "mobile-sheet-closed")} style={sheetDragOffset ? { transform: `translateY(${sheetDragOffset}px)` } : undefined}>
+      <div className={clsx("admin-main-panel relative col-start-2 row-start-2 min-w-[700px] min-h-0 flex flex-col bg-[#F6F6F4] rounded-[24px] border border-gray-200 overflow-hidden shadow-[0_16px_40px_rgba(15,23,42,0.08)]", !isMobileEditorOpen && "mobile-sheet-closed")} style={sheetDragOffset ? { transform: `translateY(${sheetDragOffset}px)` } : undefined}>
+        <PanelUpgradePromptHost />
         <div className="mobile-sheet-header hidden">
           <div className="mobile-sheet-swipe-zone" onPointerDown={handleSheetPointerDown} onPointerMove={handleSheetPointerMove} onPointerUp={handleSheetPointerEnd} onPointerCancel={handleSheetPointerEnd} aria-label="아래로 밀어 편집 패널 닫기"><span /></div>
           <button type="button" onClick={() => setIsMobileEditorOpen(false)} className="mobile-sheet-close" aria-label="편집 패널 닫기"><X /></button>
@@ -578,6 +602,7 @@ const Admin = () => {
                 {activeTab === "profile" && t("profileTitle", state.language)}
                 {activeTab === "appearance" && t("designTitle", state.language)}
                 {activeTab === "analytics" && t("analyticsTitle", state.language)}
+                {activeTab === "sales" && (state.language === 'ko' ? '판매 관리' : 'Sales management')}
                 {activeTab === "marketing" && t("marketingTitle", state.language)}
                 {activeTab === "automation" && t("growthTitle", state.language)}
                 {activeTab === "settings" && t("settingsTitle", state.language)}
@@ -618,9 +643,9 @@ const Admin = () => {
 
                 {/* Cancel Button */}
                 <button
-                  onClick={() => {
+                  onClick={async () => {
                     if (state.isDirty) {
-                      if (confirm('변경사항을 취소하시겠습니까?')) {
+                      if (await confirmInPage('변경사항을 취소하시겠습니까?', { confirmLabel: '변경 취소' })) {
                         state.cancelChanges();
                       }
                     }
@@ -640,14 +665,23 @@ const Admin = () => {
                 <button
                   onClick={() => void handleManualSave(true)}
                   disabled={!state.isDirty || isSaving}
+                  aria-live="polite"
                   className={clsx(
                     "flex h-12 min-w-[116px] items-center justify-center rounded-full px-8 text-base font-black transition",
-                    state.isDirty && !isSaving
+                    isSaveConfirmationVisible && !state.isDirty && !isSaving
+                      ? "cursor-default border border-emerald-600 bg-emerald-600 text-white shadow-[0_8px_20px_rgba(5,150,105,0.24)]"
+                      : state.isDirty && !isSaving
                       ? "cursor-pointer bg-gray-950 text-white shadow-[0_10px_24px_rgba(15,23,42,0.28)] hover:bg-black hover:shadow-[0_12px_30px_rgba(15,23,42,0.36)] active:scale-95"
                       : "cursor-not-allowed border border-gray-200 bg-gray-200 text-gray-500 shadow-none"
                   )}
                 >
-                  <span>{t("save", state.language)}</span>
+                  {isSaving ? (
+                    <span className="flex items-center gap-2"><LoaderCircle className="h-4 w-4 animate-spin" />{state.language === 'ko' ? '저장 중…' : 'Saving…'}</span>
+                  ) : isSaveConfirmationVisible && !state.isDirty ? (
+                    <span className="flex items-center gap-2"><Check className="h-4 w-4" />{state.language === 'ko' ? '저장 완료' : 'Saved'}</span>
+                  ) : (
+                    <span>{t("save", state.language)}</span>
+                  )}
                 </button>
               </div>}
             </div>
@@ -659,6 +693,7 @@ const Admin = () => {
               {activeTab === "profile" && <ProfileEditor />}
               {activeTab === "appearance" && <AppearanceEditor />}
               {activeTab === "analytics" && <AnalyticsEditor />}
+              {activeTab === "sales" && <StoreSalesDashboard />}
               {activeTab === "marketing" && <MarketingEditor />}
               {activeTab === "automation" && <GrowthEditor />}
               {activeTab === "settings" && <SettingsEditor />}
@@ -669,8 +704,10 @@ const Admin = () => {
         {/* Mobile Bottom Navigation */}
         <div className="admin-mobile-bottom-nav sm:hidden border-t border-gray-200 bg-white flex justify-around p-3 pb-safe">
           {activeTab === 'appearance' ? <>
+            <button onClick={() => openAppearanceView('profile')} className="flex flex-col items-center gap-1 text-gray-500"><UserIcon className="w-5 h-5" /><span className="text-[10px]">{state.language === 'ko' ? '프로필' : 'Profile'}</span></button>
             <button onClick={() => openAppearanceView('theme')} className="flex flex-col items-center gap-1 text-gray-500"><LayoutGrid className="w-5 h-5" /><span className="text-[10px]">{state.language === 'ko' ? '테마' : 'Theme'}</span></button>
-            <button onClick={() => openAppearanceView('colors')} className="flex flex-col items-center gap-1 text-gray-500"><Palette className="w-5 h-5" /><span className="text-[10px]">{state.language === 'ko' ? '색상' : 'Colors'}</span></button>
+            <button onClick={() => openAppearanceView('colors')} className="flex flex-col items-center gap-1 text-gray-500"><Palette className="w-5 h-5" /><span className="text-[10px]">{state.language === 'ko' ? '배경' : 'Background'}</span></button>
+            <button onClick={() => openAppearanceView('typography')} className="flex flex-col items-center gap-1 text-gray-500"><Type className="w-5 h-5" /><span className="text-[10px]">{state.language === 'ko' ? '글꼴' : 'Type'}</span></button>
             <button onClick={() => openAppearanceView('buttons')} className="flex flex-col items-center gap-1 text-gray-500"><Link2 className="w-5 h-5" /><span className="text-[10px]">{state.language === 'ko' ? '버튼' : 'Buttons'}</span></button>
             <button onClick={() => openAppearanceView('stickers')} className="flex flex-col items-center gap-1 text-gray-500"><Sparkles className="w-5 h-5" /><span className="text-[10px]">{state.language === 'ko' ? '스티커' : 'Stickers'}</span></button>
           </> : <><button
@@ -712,6 +749,16 @@ const Admin = () => {
             <BarChart3 className="w-5 h-5" />
             <span className="text-[10px]">{state.language === 'ko' ? '분석' : 'Insights'}</span>
           </button>
+          {hasSalesProducts && <button
+            onClick={() => requestNavigation("sales")}
+            className={clsx(
+              "flex flex-col items-center gap-1",
+              activeTab === "sales" ? "text-[#ff5f35] font-bold" : "text-gray-400"
+            )}
+          >
+            <ShoppingBag className="w-5 h-5" />
+            <span className="text-[10px]">{state.language === 'ko' ? '판매' : 'Sales'}</span>
+          </button>}
           <button
             onClick={() => requestNavigation("automation")}
             className={clsx(
@@ -791,8 +838,10 @@ const Admin = () => {
       {!isMobileEditorOpen && (
         <div className="mobile-tab-dock hidden" aria-label="모바일 관리자 메뉴">
           {activeTab === 'appearance' ? <>
+            <button type="button" onClick={() => openAppearanceView('profile')}><UserIcon /><span>{state.language === 'ko' ? '프로필' : 'Profile'}</span></button>
             <button type="button" onClick={() => openAppearanceView('theme')}><LayoutGrid /><span>{state.language === 'ko' ? '테마' : 'Theme'}</span></button>
-            <button type="button" onClick={() => openAppearanceView('colors')}><Palette /><span>{state.language === 'ko' ? '색상' : 'Colors'}</span></button>
+            <button type="button" onClick={() => openAppearanceView('colors')}><Palette /><span>{state.language === 'ko' ? '배경' : 'Background'}</span></button>
+            <button type="button" onClick={() => openAppearanceView('typography')}><Type /><span>{state.language === 'ko' ? '글꼴' : 'Type'}</span></button>
             <button type="button" onClick={() => openAppearanceView('buttons')}><Link2 /><span>{state.language === 'ko' ? '버튼' : 'Buttons'}</span></button>
             <button type="button" onClick={() => openAppearanceView('stickers')}><Sparkles /><span>{state.language === 'ko' ? '스티커' : 'Stickers'}</span></button>
           </> : <>
@@ -800,19 +849,9 @@ const Admin = () => {
             <button type="button" className="text-black"><Eye /><span>{state.language === 'ko' ? '프리뷰' : 'Preview'}</span></button>
             <button type="button" onClick={() => requestNavigation("appearance")}><Palette /><span>{state.language === 'ko' ? '디자인' : 'Design'}</span></button>
             <button type="button" onClick={() => requestNavigation("analytics")}><BarChart3 /><span>{state.language === 'ko' ? '분석' : 'Insights'}</span></button>
+            {hasSalesProducts && <button type="button" onClick={() => requestNavigation("sales")}><ShoppingBag /><span>{state.language === 'ko' ? '판매' : 'Sales'}</span></button>}
             <button type="button" onClick={() => requestNavigation("automation")}><UserIcon /><span>{state.language === 'ko' ? '고객' : 'Audience'}</span></button>
           </>}
-        </div>
-      )}
-
-      {isSaveToastVisible && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-24 left-1/2 z-[30000] flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full border-2 border-[#171714] bg-[#d9ff67] px-5 py-3 text-sm font-black text-[#171714] shadow-[4px_4px_0_#171714] animate-in fade-in slide-in-from-bottom-2 sm:bottom-8"
-        >
-          <Check className="h-4 w-4" />
-          {state.language === 'ko' ? '저장 완료' : 'Saved'}
         </div>
       )}
 
