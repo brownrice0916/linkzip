@@ -48,9 +48,11 @@ const TemplateSelection = () => {
               {presets.map((preset) => {
                 const isSelected = templateType === 'preset' && templateValue === preset.id;
                 return (
-                  <div
+                  <button
+                    type="button"
                     key={preset.id}
                     onClick={() => setTemplate('preset', preset.id)}
+                    aria-pressed={isSelected}
                     className={clsx(
                       'relative rounded-xl border-2 p-1 cursor-pointer transition-all duration-200 hover:scale-105',
                       isSelected ? 'border-indigo-600' : 'border-transparent hover:border-indigo-300'
@@ -70,7 +72,7 @@ const TemplateSelection = () => {
                       <p className="text-sm font-medium text-gray-900">{preset.name}</p>
                       <p className="text-xs text-gray-500">{preset.desc}</p>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -87,8 +89,11 @@ const TemplateSelection = () => {
                 const isSelected = templateType === 'color' && templateValue === color;
                 return (
                   <button
+                    type="button"
                     key={color}
                     onClick={() => setTemplate('color', color)}
+                    aria-label={`배경색 ${color}`}
+                    aria-pressed={isSelected}
                     className={clsx(
                       'w-14 h-14 rounded-full flex items-center justify-center transition-transform hover:scale-110 shadow-sm border',
                       isSelected ? 'ring-4 ring-offset-2 ring-indigo-600' : 'border-gray-200'

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Building2, Check, Sparkles, UserRound, X } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useStore } from '../../store/useStore';
@@ -7,6 +7,7 @@ import {
   writeOnboardingSurvey,
   type OnboardingUserType,
 } from '../../domain/onboardingSurvey';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 
 const userTypes: Array<{
   id: OnboardingUserType;
@@ -89,6 +90,9 @@ const OnboardingSurvey = () => {
   const [goals, setGoals] = useState<string[]>(saved?.goals || []);
   const [selectedCategories, setSelectedCategories] = useState<string[]>(saved?.categories || []);
   const [showConfirm, setShowConfirm] = useState(false);
+  const confirmDialogRef = useRef<HTMLDivElement>(null);
+
+  useModalFocusTrap(showConfirm, confirmDialogRef, () => setShowConfirm(false));
 
   const displayName = useMemo(() => {
     const name = user?.displayName?.trim() || user?.email?.split('@')[0] || '회원';
@@ -146,6 +150,7 @@ const OnboardingSurvey = () => {
                     type="button"
                     key={item.id}
                     onClick={() => { setUserType(item.id); setGoals([]); }}
+                    aria-pressed={selected}
                     className={`group flex w-full items-center gap-5 rounded-2xl border-2 p-5 text-left transition-all sm:p-6 ${selected ? 'border-[#ff7a4a] bg-[#fff7f3] shadow-sm' : 'border-gray-200 bg-white hover:border-gray-300 hover:shadow-sm'}`}
                   >
                     <span className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl ${item.color}`}>{item.icon}</span>
@@ -172,7 +177,7 @@ const OnboardingSurvey = () => {
               {goalsByType[userType].map((item) => {
                 const selected = goals.includes(item.title);
                 return (
-                  <button type="button" key={item.title} onClick={() => toggleGoal(item.title)} className={`flex w-full items-center justify-between rounded-2xl border-2 p-5 text-left transition ${selected ? 'border-[#ff7a4a] bg-[#fff7f3]' : 'border-gray-200 hover:border-gray-300'}`}>
+                  <button type="button" key={item.title} onClick={() => toggleGoal(item.title)} aria-pressed={selected} className={`flex w-full items-center justify-between rounded-2xl border-2 p-5 text-left transition ${selected ? 'border-[#ff7a4a] bg-[#fff7f3]' : 'border-gray-200 hover:border-gray-300'}`}>
                     <span><strong className="block text-base font-extrabold sm:text-lg">{item.title}</strong><span className="mt-1 block text-sm text-gray-500 sm:text-base">{item.description}</span></span>
                     {selected && <Check className="ml-4 h-6 w-6 shrink-0 text-[#ff5a1f]" />}
                   </button>
@@ -196,7 +201,7 @@ const OnboardingSurvey = () => {
               {categories.map(([emoji, label]) => {
                 const selected = selectedCategories.includes(label);
                 return (
-                  <button type="button" key={label} onClick={() => toggleLimited(label, selectedCategories, setSelectedCategories)} className={`relative flex min-h-32 flex-col items-center justify-center rounded-2xl border-2 p-4 transition sm:min-h-40 ${selected ? 'border-[#ff7a4a] bg-[#fff7f3] shadow-sm' : 'border-gray-200 hover:border-gray-300 hover:shadow-sm'}`}>
+                  <button type="button" key={label} onClick={() => toggleLimited(label, selectedCategories, setSelectedCategories)} aria-pressed={selected} className={`relative flex min-h-32 flex-col items-center justify-center rounded-2xl border-2 p-4 transition sm:min-h-40 ${selected ? 'border-[#ff7a4a] bg-[#fff7f3] shadow-sm' : 'border-gray-200 hover:border-gray-300 hover:shadow-sm'}`}>
                     <span className="text-5xl" aria-hidden>{emoji}</span>
                     <strong className="mt-4 text-base sm:text-lg">{label}</strong>
                     {selected && <span className="absolute right-3 top-3 rounded-full bg-[#ff5a1f] p-1 text-white"><Check className="h-4 w-4" /></span>}
@@ -214,12 +219,12 @@ const OnboardingSurvey = () => {
       </div>
 
       {showConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]" role="dialog" aria-modal="true" aria-labelledby="category-confirm-title">
-          <div className="relative w-full max-w-lg overflow-hidden rounded-3xl bg-white shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-5 backdrop-blur-[2px]">
+          <div ref={confirmDialogRef} className="relative w-full max-w-lg overflow-hidden rounded-3xl bg-white shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="category-confirm-title" aria-describedby="category-confirm-description" tabIndex={-1}>
             <button type="button" onClick={() => setShowConfirm(false)} className="absolute right-4 top-4 rounded-full p-2 text-gray-400 transition hover:bg-gray-100 hover:text-gray-900" aria-label="닫기"><X className="h-5 w-5" /></button>
             <div className="px-7 pb-7 pt-12 text-center sm:px-10">
               <h2 id="category-confirm-title" className="text-2xl font-black">선택한 카테고리는 <span className="text-[#ff5a1f]">{selectedCategories.length}개</span>입니다</h2>
-              <p className="mt-3 text-gray-500">이용 중 언제라도 변경할 수 있어요</p>
+              <p id="category-confirm-description" className="mt-3 text-gray-500">이용 중 언제라도 변경할 수 있어요</p>
               <div className="mt-7 flex flex-wrap justify-center gap-3">
                 {selectedCategories.map((label, index) => {
                   const emoji = categories.find((item) => item[1] === label)?.[0];

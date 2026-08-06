@@ -20,7 +20,7 @@ const PrivateBetaBadge = ({
       <button
         type="button"
         className={[
-          'inline-flex cursor-pointer items-center rounded-full border font-black tracking-tight transition hover:-translate-y-0.5',
+          'inline-flex min-h-11 cursor-pointer items-center rounded-full border font-black tracking-tight outline-none transition hover:-translate-y-0.5 focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2',
           compact ? 'gap-1 px-2 py-1 text-[10px]' : 'gap-1.5 px-2.5 py-1.5 text-xs',
           dark
             ? 'border-[#ffcf4a]/40 bg-[#ffcf4a]/15 text-[#ffcf4a]'
@@ -47,10 +47,10 @@ const PrivateBetaBadge = ({
           <button
             type="button"
             onClick={() => setIsOpen(false)}
-            className="absolute right-2.5 top-2.5 flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[#6d6558] transition hover:bg-[#f1ede4] hover:text-[#171714]"
+            className="absolute right-1.5 top-1.5 flex h-11 w-11 cursor-pointer items-center justify-center rounded-full text-[#6d6558] outline-none transition hover:bg-[#f1ede4] hover:text-[#171714] focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2"
             aria-label={isKo ? '안내 닫기' : 'Close information'}
           >
-            <X className="h-4 w-4" />
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
           <strong className="block pr-8 text-sm font-black">
             {isKo ? '아직 정식 출시 전이에요' : 'Not publicly released yet'}

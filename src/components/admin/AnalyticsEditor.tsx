@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useStore, type CustomLink } from '../../store/useStore';
 import { 
   BarChart3, 
@@ -17,13 +17,21 @@ import {
   Sparkles,
   CalendarDays,
   ChevronDown,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import clsx from 'clsx';
 import { requestUpgradePrompt } from '../UpgradePromptHost';
-import { subscribeToAnalytics } from '../../services/analyticsService';
+import {
+  fetchAnalyticsPage,
+  type AnalyticsPageCursor,
+} from '../../services/analyticsService';
 import {
   filterAnalyticsByDateRange,
   filterAnalyticsByPeriod,
+  formatCtr,
+  mergeAnalyticsPages,
+  normalizeAnalyticsDateRange,
   sumAnalytics,
   sumLinkClicks,
   toLocalDateKey,
@@ -62,7 +70,6 @@ const formatCompactDateLabel = (dateKey: string, includeYear = true) => {
 export const AnalyticsEditor: React.FC = () => {
   const {
     user,
-    pageViews,
     socialLinks,
     customLinks,
     analyticsDailyHistory,
@@ -78,13 +85,99 @@ export const AnalyticsEditor: React.FC = () => {
   const [rangeStart, setRangeStart] = useState(() => createDateKey(-6));
   const [rangeEnd, setRangeEnd] = useState(() => createDateKey());
   const [isCustomPeriodOpen, setIsCustomPeriodOpen] = useState(false);
+  const [analyticsCursor, setAnalyticsCursor] = useState<AnalyticsPageCursor | null>(null);
+  const [hasMoreAnalytics, setHasMoreAnalytics] = useState(false);
+  const [isAnalyticsLoading, setIsAnalyticsLoading] = useState(false);
+  const [isLoadingMoreAnalytics, setIsLoadingMoreAnalytics] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [analyticsReloadKey, setAnalyticsReloadKey] = useState(0);
+  const activeQueryKeyRef = useRef('');
+
+  const earliestAvailableDate = planEntitlements.analyticsDays === null
+    ? null
+    : createDateKey(-(planEntitlements.analyticsDays - 1));
+  const requestedRange = analyticsPeriod === 'date'
+    ? { startDate: selectedDate, endDate: selectedDate }
+    : analyticsPeriod === 'range'
+      ? normalizeAnalyticsDateRange(rangeStart, rangeEnd)
+      : {
+          startDate: createDateKey(analyticsPeriod === 'day' ? 0 : analyticsPeriod === 'week' ? -6 : -29),
+          endDate: createDateKey(),
+        };
+  const analyticsQueryStart = earliestAvailableDate && requestedRange.startDate < earliestAvailableDate
+    ? earliestAvailableDate
+    : requestedRange.startDate;
+  const analyticsQueryEnd = earliestAvailableDate && requestedRange.endDate < earliestAvailableDate
+    ? earliestAvailableDate
+    : requestedRange.endDate;
+  const analyticsQueryKey = `${user?.uid || ''}:${analyticsQueryStart}:${analyticsQueryEnd}:${analyticsReloadKey}`;
 
   useEffect(() => {
-    if (!user?.uid) return;
-    return subscribeToAnalytics(user.uid, loadAnalytics, (error) => {
-      console.error('Failed to subscribe to analytics:', error);
-    });
-  }, [user?.uid, loadAnalytics]);
+    if (!user?.uid) return undefined;
+    let active = true;
+    activeQueryKeyRef.current = analyticsQueryKey;
+    setIsAnalyticsLoading(true);
+    setAnalyticsError(null);
+    setAnalyticsCursor(null);
+    setHasMoreAnalytics(false);
+    loadAnalytics({ pageViews: 0, daily: [], linkClicks: {} });
+
+    fetchAnalyticsPage(user.uid, analyticsQueryStart, analyticsQueryEnd)
+      .then((page) => {
+        if (!active) return;
+        const daily = [...page.daily].sort((a, b) => a.date.localeCompare(b.date));
+        loadAnalytics({
+          pageViews: sumAnalytics(daily).views,
+          daily,
+          linkClicks: sumLinkClicks(daily),
+        });
+        setAnalyticsCursor(page.cursor);
+        setHasMoreAnalytics(page.hasMore);
+      })
+      .catch(() => {
+        if (!active) return;
+        loadAnalytics({ pageViews: 0, daily: [], linkClicks: {} });
+        setAnalyticsError('통계를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      })
+      .finally(() => {
+        if (active) setIsAnalyticsLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [analyticsQueryEnd, analyticsQueryKey, analyticsQueryStart, loadAnalytics, user?.uid]);
+
+  const loadMoreAnalytics = async () => {
+    if (!user?.uid || !analyticsCursor || isLoadingMoreAnalytics) return;
+    const requestKey = analyticsQueryKey;
+    setIsLoadingMoreAnalytics(true);
+    setAnalyticsError(null);
+    try {
+      const page = await fetchAnalyticsPage(
+        user.uid,
+        analyticsQueryStart,
+        analyticsQueryEnd,
+        analyticsCursor,
+      );
+      if (activeQueryKeyRef.current !== requestKey) return;
+      const daily = mergeAnalyticsPages(analyticsDailyHistory, page.daily)
+        .sort((a, b) => a.date.localeCompare(b.date));
+      loadAnalytics({
+        pageViews: sumAnalytics(daily).views,
+        daily,
+        linkClicks: sumLinkClicks(daily),
+      });
+      setAnalyticsCursor(page.cursor);
+      setHasMoreAnalytics(page.hasMore);
+    } catch {
+      if (activeQueryKeyRef.current === requestKey) {
+        setAnalyticsError('추가 통계를 불러오지 못했습니다. 다시 시도해 주세요.');
+      }
+    } finally {
+      if (activeQueryKeyRef.current === requestKey) setIsLoadingMoreAnalytics(false);
+    }
+  };
 
   // Helper to extract flattened list of all links (including inside collections)
   const getAllLinks = (linksList: CustomLink[]): CustomLink[] => {
@@ -109,9 +202,6 @@ export const AnalyticsEditor: React.FC = () => {
   const flatLinks = [...getAllLinks(customLinks), ...socialAnalyticsLinks];
 
   // Period summary is based on daily source data so views, clicks and CTR use the same range.
-  const earliestAvailableDate = planEntitlements.analyticsDays === null
-    ? null
-    : createDateKey(-(planEntitlements.analyticsDays - 1));
   const availableHistory = earliestAvailableDate
     ? analyticsDailyHistory.filter((item) => item.date >= earliestAvailableDate)
     : analyticsDailyHistory;
@@ -136,11 +226,14 @@ export const AnalyticsEditor: React.FC = () => {
     : analyticsPeriod === 'range'
       ? `${formatCompactDateLabel(rangeStart <= rangeEnd ? rangeStart : rangeEnd)} – ${formatCompactDateLabel(rangeStart <= rangeEnd ? rangeEnd : rangeStart, false)}`
       : '기간 선택';
+  const displayedDataLabel = hasMoreAnalytics
+    ? `최근 ${analyticsDailyHistory.length}개 집계일`
+    : periodLabel;
   const totalClicks = periodSummary.clicks;
   const periodPageViews = periodSummary.views;
 
   // Overall Click-Through Rate (CTR)
-  const overallCtr = periodPageViews > 0 ? ((totalClicks / periodPageViews) * 100).toFixed(1) : '0.0';
+  const overallCtr = formatCtr(totalClicks, periodPageViews);
 
   // Top Performing Link
   const topLinkCandidate = [...periodLinks].sort((a, b) => (b.clicks || 0) - (a.clicks || 0))[0];
@@ -199,7 +292,7 @@ export const AnalyticsEditor: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <h2 className="text-lg font-black text-gray-950">페이지 성과</h2>
-            <span className="inline-flex items-center gap-1 rounded-full bg-gray-100 px-2.5 py-1 text-[10px] font-black text-gray-800"><Sparkles className="h-3 w-3" />실시간 집계</span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-gray-100 px-2.5 py-1 text-[10px] font-black text-gray-800"><Sparkles aria-hidden="true" className="h-3 w-3" />기간별 조회</span>
           </div>
           <p className="mt-1 text-xs font-semibold text-gray-500">{periodLabel}</p>
         </div>
@@ -275,7 +368,42 @@ export const AnalyticsEditor: React.FC = () => {
               </div>
             )}
           </div>
+          <button
+            type="button"
+            aria-label="통계 새로고침"
+            title="통계 새로고침"
+            onClick={() => setAnalyticsReloadKey((key) => key + 1)}
+            disabled={isAnalyticsLoading}
+            className="flex min-h-11 w-full items-center justify-center rounded-xl border border-gray-200 bg-white px-3 text-gray-600 outline-none transition hover:border-gray-400 hover:text-gray-950 focus-visible:ring-2 focus-visible:ring-gray-950 focus-visible:ring-offset-2 disabled:cursor-wait disabled:text-gray-300 sm:h-10 sm:min-h-10 sm:w-10"
+          >
+            <RefreshCw aria-hidden="true" className={clsx('h-4 w-4', isAnalyticsLoading && 'animate-spin')} />
+          </button>
         </div>
+      </div>
+
+      <div aria-live="polite">
+        {isAnalyticsLoading ? (
+          <div className="flex min-h-11 items-center justify-center gap-2 rounded-xl bg-gray-50 px-4 text-xs font-bold text-gray-500">
+            <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
+            통계를 불러오는 중입니다.
+          </div>
+        ) : analyticsError ? (
+          <div role="alert" className="flex min-h-11 flex-col gap-3 rounded-xl border border-red-100 bg-red-50 px-4 py-3 text-xs font-bold text-red-700 sm:flex-row sm:items-center sm:justify-between">
+            <span>{analyticsError}</span>
+            <button
+              type="button"
+              onClick={() => setAnalyticsReloadKey((key) => key + 1)}
+              className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-white px-4 text-gray-950 shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-gray-950 focus-visible:ring-offset-2"
+            >
+              <RefreshCw aria-hidden="true" className="h-4 w-4" />
+              다시 시도
+            </button>
+          </div>
+        ) : hasMoreAnalytics ? (
+          <p className="rounded-xl bg-blue-50 px-4 py-3 text-xs font-bold text-blue-800">
+            선택 기간 중 최근 {analyticsDailyHistory.length}개 집계일을 먼저 표시하고 있습니다. 아래에서 이전 통계를 더 불러올 수 있습니다.
+          </p>
+        ) : null}
       </div>
 
       {/* 4 Summary Metric Cards */}
@@ -294,7 +422,7 @@ export const AnalyticsEditor: React.FC = () => {
               {periodPageViews.toLocaleString()} <span className="text-xs font-bold text-gray-400">회</span>
             </div>
             <div className="flex items-center gap-1 mt-1 text-[11px] font-bold text-gray-500">
-              <span>{periodLabel} 실제 조회 데이터</span>
+              <span>{displayedDataLabel} 실제 조회 데이터</span>
             </div>
           </div>
         </div>
@@ -312,7 +440,7 @@ export const AnalyticsEditor: React.FC = () => {
               {totalClicks.toLocaleString()} <span className="text-xs font-bold text-gray-400">회</span>
             </div>
             <div className="flex items-center gap-1 mt-1 text-[11px] font-bold text-gray-500">
-              <span>{periodLabel} 실제 클릭 데이터</span>
+              <span>{displayedDataLabel} 실제 클릭 데이터</span>
             </div>
           </div>
         </div>
@@ -330,7 +458,7 @@ export const AnalyticsEditor: React.FC = () => {
               {overallCtr}%
             </div>
             <div className="flex items-center gap-1 mt-1 text-[11px] font-bold text-amber-600">
-              <span>{periodLabel} 클릭 ÷ 조회</span>
+              <span>{displayedDataLabel} 클릭 ÷ 조회</span>
             </div>
           </div>
         </div>
@@ -349,7 +477,7 @@ export const AnalyticsEditor: React.FC = () => {
             </div>
             <div className="flex items-center gap-1.5 mt-1 text-[11px] font-bold text-gray-500">
               <span className="text-gray-950 font-extrabold">{topLink?.clicks || 0}회 클릭</span>
-              <span>• CTR {pageViews > 0 ? (((topLink?.clicks || 0) / pageViews) * 100).toFixed(1) : '0.0'}%</span>
+              <span>• CTR {formatCtr(topLink?.clicks || 0, periodPageViews)}%</span>
             </div>
           </div>
         </div>
@@ -362,7 +490,7 @@ export const AnalyticsEditor: React.FC = () => {
           <div className="space-y-0.5">
             <h3 className="font-extrabold text-base text-gray-900 flex items-center gap-2">
               <BarChart3 className="w-5 h-5 text-gray-950" />
-              <span>{periodLabel} 트래픽 및 클릭 추이</span>
+              <span>{displayedDataLabel} 트래픽 및 클릭 추이</span>
             </h3>
             <p className="text-xs text-gray-500">일별 조회수 대비 실제 클릭수 비교 차트</p>
           </div>
@@ -422,6 +550,17 @@ export const AnalyticsEditor: React.FC = () => {
             );
           })}
         </div>
+        {hasMoreAnalytics && (
+          <button
+            type="button"
+            onClick={loadMoreAnalytics}
+            disabled={isLoadingMoreAnalytics}
+            className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-gray-200 bg-white px-4 text-xs font-black text-gray-800 outline-none transition hover:border-gray-400 hover:bg-gray-50 focus-visible:ring-2 focus-visible:ring-gray-950 focus-visible:ring-offset-2 disabled:cursor-wait disabled:text-gray-400"
+          >
+            {isLoadingMoreAnalytics && <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />}
+            {isLoadingMoreAnalytics ? '이전 통계를 불러오는 중' : '이전 통계 더 보기'}
+          </button>
+        )}
       </div>
 
       {/* Link-by-Link Detailed Breakdown List */}
@@ -434,7 +573,7 @@ export const AnalyticsEditor: React.FC = () => {
               <MousePointerClick className="w-5 h-5 text-gray-950" />
               <span>링크별 클릭수 & 클릭률 (CTR) 상세 분석</span>
             </h3>
-            <p className="text-xs text-gray-500">{periodLabel} 기준 개별 블록 및 링크의 성과입니다.</p>
+            <p className="text-xs text-gray-500">{displayedDataLabel} 기준 개별 블록 및 링크의 성과입니다.</p>
           </div>
 
           <div className="grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
@@ -482,7 +621,7 @@ export const AnalyticsEditor: React.FC = () => {
           <div className="space-y-3">
             {sortedLinks.map((link, idx) => {
               const linkClicks = link.clicks || 0;
-              const linkCtr = periodPageViews > 0 ? ((linkClicks / periodPageViews) * 100).toFixed(1) : '0.0';
+              const linkCtr = formatCtr(linkClicks, periodPageViews);
               const ctrNum = parseFloat(linkCtr);
 
               return (

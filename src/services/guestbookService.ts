@@ -1,15 +1,25 @@
 import {
   collection,
   doc,
+  documentId,
+  getCountFromServer,
+  getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { getFunctions, httpsCallable } from 'firebase/functions';
+import { app, db } from '../lib/firebase';
+import { GUESTBOOK_PAGE_SIZE, sliceGuestbookPage } from '../domain/guestbookPagination';
 
 export interface GuestbookEntry {
   id: string;
@@ -57,68 +67,139 @@ export interface GuestbookEntryChanges {
   isSecret: boolean;
 }
 
+export type GuestbookPageCursor = QueryDocumentSnapshot<DocumentData>;
+
+export interface GuestbookPage<T> {
+  items: T[];
+  cursor: GuestbookPageCursor | null;
+  hasMore: boolean;
+}
+
+export function guestbookSubmissionErrorMessage(error: unknown, fallback: string): string {
+  if (!error || typeof error !== 'object') return fallback;
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+  const message = 'message' in error && typeof error.message === 'string' ? error.message.trim() : '';
+  return [
+    'functions/invalid-argument',
+    'functions/not-found',
+    'functions/resource-exhausted',
+  ].includes(code) && message ? message : fallback;
+}
+
 async function hashGuestbookPassword(entryId: string, password: string): Promise<string> {
   const bytes = new TextEncoder().encode(`${entryId}:${password}`);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export function subscribeToGuestbook(
+function mapGuestbookEntry(item: QueryDocumentSnapshot<DocumentData>, targetUsername: string): GuestbookEntry {
+  const data = item.data();
+  return {
+    id: item.id,
+    targetUsername: data.targetUsername || targetUsername,
+    targetOwnerUid: data.targetOwnerUid || '',
+    authorName: data.authorName || '익명',
+    authorUid: data.authorUid || null,
+    content: data.content || '',
+    isSecret: Boolean(data.isSecret),
+    likes: Number(data.likes || 0),
+    isHidden: Boolean(data.isHidden),
+    hasEditPassword: Boolean(data.hasEditPassword),
+    editChallengeId: data.editChallengeId,
+    createdAt: data.createdAt || null,
+    updatedAt: data.updatedAt || null,
+  };
+}
+
+function mapGuestbookReply(item: QueryDocumentSnapshot<DocumentData>): GuestbookReply {
+  const data = item.data();
+  return {
+    id: item.id,
+    entryId: data.entryId,
+    targetUsername: data.targetUsername,
+    authorUid: data.authorUid || null,
+    authorPhotoUrl: data.authorPhotoUrl || null,
+    authorName: data.authorName || '익명',
+    content: data.content || '',
+    hasEditPassword: Boolean(data.hasEditPassword),
+    editChallengeId: data.editChallengeId,
+    createdAt: data.createdAt || null,
+    updatedAt: data.updatedAt || null,
+  };
+}
+
+function createPage<T>(
+  documents: QueryDocumentSnapshot<DocumentData>[],
+  mapDocument: (document: QueryDocumentSnapshot<DocumentData>) => T,
+): GuestbookPage<T> {
+  const page = sliceGuestbookPage(documents);
+  return {
+    items: page.items.map(mapDocument),
+    cursor: page.items.at(-1) || null,
+    hasMore: page.hasMore,
+  };
+}
+
+const guestbookQuery = (targetUsername: string, cursor?: GuestbookPageCursor) => query(
+  collection(db, 'guestbooks'),
+  where('targetUsername', '==', targetUsername),
+  orderBy('createdAt', 'desc'),
+  orderBy(documentId(), 'desc'),
+  ...(cursor ? [startAfter(cursor)] : []),
+  limit(GUESTBOOK_PAGE_SIZE),
+);
+
+const guestbookRepliesQuery = (targetUsername: string, cursor?: GuestbookPageCursor) => query(
+  collection(db, 'guestbookReplies'),
+  where('targetUsername', '==', targetUsername),
+  orderBy('createdAt', 'desc'),
+  orderBy(documentId(), 'desc'),
+  ...(cursor ? [startAfter(cursor)] : []),
+  limit(GUESTBOOK_PAGE_SIZE),
+);
+
+export function subscribeToGuestbookPage(
   targetUsername: string,
-  onEntries: (entries: GuestbookEntry[]) => void,
+  onPage: (page: GuestbookPage<GuestbookEntry>) => void,
   onError: (error: Error) => void,
 ): Unsubscribe {
-  const entriesQuery = query(
-    collection(db, 'guestbooks'),
-    where('targetUsername', '==', targetUsername),
-  );
-
-  return onSnapshot(entriesQuery, (snapshot) => {
-    const entries = snapshot.docs.map((item) => {
-      const data = item.data();
-      return {
-        id: item.id,
-        targetUsername: data.targetUsername || targetUsername,
-        targetOwnerUid: data.targetOwnerUid || '',
-        authorName: data.authorName || '익명',
-        authorUid: data.authorUid || null,
-        content: data.content || '',
-        isSecret: Boolean(data.isSecret),
-        likes: Number(data.likes || 0),
-        isHidden: Boolean(data.isHidden),
-        hasEditPassword: Boolean(data.hasEditPassword),
-        editChallengeId: data.editChallengeId,
-        createdAt: data.createdAt || null,
-        updatedAt: data.updatedAt || null,
-      } satisfies GuestbookEntry;
-    });
-    entries.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-    onEntries(entries);
+  return onSnapshot(guestbookQuery(targetUsername), (snapshot) => {
+    onPage(createPage(snapshot.docs, (item) => mapGuestbookEntry(item, targetUsername)));
   }, onError);
 }
 
+export async function fetchNextGuestbookPage(
+  targetUsername: string,
+  cursor: GuestbookPageCursor,
+): Promise<GuestbookPage<GuestbookEntry>> {
+  const snapshot = await getDocs(guestbookQuery(targetUsername, cursor));
+  return createPage(snapshot.docs, (item) => mapGuestbookEntry(item, targetUsername));
+}
+
+export async function getGuestbookEntryCount(targetUsername: string): Promise<number> {
+  const snapshot = await getCountFromServer(query(
+    collection(db, 'guestbooks'),
+    where('targetUsername', '==', targetUsername),
+  ));
+  return snapshot.data().count;
+}
+
 export async function addGuestbookEntry(entry: GuestbookEntryDraft, editPassword?: string): Promise<string> {
-  const entryRef = doc(collection(db, 'guestbooks'));
-  const hasEditPassword = !entry.authorUid && Boolean(editPassword);
-  const batch = writeBatch(db);
-
-  batch.set(entryRef, {
-    ...entry,
-    isHidden: false,
-    hasEditPassword,
-    createdAt: serverTimestamp(),
+  const callable = httpsCallable<{
+    targetUsername: string;
+    authorName: string;
+    content: string;
+    isSecret: boolean;
+    editPassword?: string;
+  }, {id: string}>(getFunctions(app, 'asia-northeast3'), 'submitGuestbookEntry');
+  const result = await callable({
+    targetUsername: entry.targetUsername,
+    authorName: entry.authorName,
+    content: entry.content,
+    isSecret: entry.isSecret,
+    ...(editPassword ? { editPassword } : {}),
   });
-
-  if (hasEditPassword && editPassword) {
-    batch.set(doc(db, 'guestbookSecrets', entryRef.id), {
-      targetUsername: entry.targetUsername,
-      passwordHash: await hashGuestbookPassword(entryRef.id, editPassword),
-      createdAt: serverTimestamp(),
-    });
-  }
-
-  await batch.commit();
-  return entryRef.id;
+  return result.data.id;
 }
 
 export async function updateGuestbookEntryAsUser(entryId: string, changes: GuestbookEntryChanges): Promise<void> {
@@ -159,10 +240,20 @@ export async function setGuestbookEntryHidden(entryId: string, isHidden: boolean
 }
 
 export async function deleteGuestbookEntry(entryId: string, replyIds: string[]): Promise<void> {
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'guestbooks', entryId));
-  replyIds.forEach((replyId) => batch.delete(doc(db, 'guestbookReplies', replyId)));
-  await batch.commit();
+  const replySnapshot = await getDocs(query(
+    collection(db, 'guestbookReplies'),
+    where('entryId', '==', entryId),
+  ));
+  const allReplyIds = Array.from(new Set([...replyIds, ...replySnapshot.docs.map((item) => item.id)]));
+  const firstBatch = writeBatch(db);
+  firstBatch.delete(doc(db, 'guestbooks', entryId));
+  allReplyIds.slice(0, 499).forEach((replyId) => firstBatch.delete(doc(db, 'guestbookReplies', replyId)));
+  await firstBatch.commit();
+  for (let offset = 499; offset < allReplyIds.length; offset += 500) {
+    const batch = writeBatch(db);
+    allReplyIds.slice(offset, offset + 500).forEach((replyId) => batch.delete(doc(db, 'guestbookReplies', replyId)));
+    await batch.commit();
+  }
 }
 
 export async function deleteGuestbookEntryWithPassword(
@@ -171,72 +262,67 @@ export async function deleteGuestbookEntryWithPassword(
   password: string,
   replyIds: string[],
 ): Promise<void> {
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'guestbookDeleteChallenges', entryId), {
+  const replySnapshot = await getDocs(query(
+    collection(db, 'guestbookReplies'),
+    where('entryId', '==', entryId),
+  ));
+  const allReplyIds = Array.from(new Set([...replyIds, ...replySnapshot.docs.map((item) => item.id)]));
+  const firstBatch = writeBatch(db);
+  firstBatch.set(doc(db, 'guestbookDeleteChallenges', entryId), {
     entryId,
     targetUsername,
     passwordHash: await hashGuestbookPassword(entryId, password),
     createdAt: serverTimestamp(),
   });
-  batch.delete(doc(db, 'guestbooks', entryId));
-  batch.delete(doc(db, 'guestbookSecrets', entryId));
-  replyIds.forEach((replyId) => batch.delete(doc(db, 'guestbookReplies', replyId)));
-  await batch.commit();
+  firstBatch.delete(doc(db, 'guestbooks', entryId));
+  firstBatch.delete(doc(db, 'guestbookSecrets', entryId));
+  allReplyIds.slice(0, 497).forEach((replyId) => firstBatch.delete(doc(db, 'guestbookReplies', replyId)));
+  await firstBatch.commit();
+  for (let offset = 497; offset < allReplyIds.length; offset += 500) {
+    const batch = writeBatch(db);
+    allReplyIds.slice(offset, offset + 500).forEach((replyId) => batch.delete(doc(db, 'guestbookReplies', replyId)));
+    await batch.commit();
+  }
 }
 
-export function subscribeToGuestbookReplies(
+export function subscribeToGuestbookRepliesPage(
   targetUsername: string,
-  onReplies: (replies: GuestbookReply[]) => void,
+  onPage: (page: GuestbookPage<GuestbookReply>) => void,
   onError: (error: Error) => void,
 ): Unsubscribe {
-  const repliesQuery = query(
-    collection(db, 'guestbookReplies'),
-    where('targetUsername', '==', targetUsername),
-  );
-
-  return onSnapshot(repliesQuery, (snapshot) => {
-    const replies = snapshot.docs.map((item) => {
-      const data = item.data();
-      return {
-        id: item.id,
-        entryId: data.entryId,
-        targetUsername: data.targetUsername,
-        authorUid: data.authorUid || null,
-        authorPhotoUrl: data.authorPhotoUrl || null,
-        authorName: data.authorName || '익명',
-        content: data.content || '',
-        hasEditPassword: Boolean(data.hasEditPassword),
-        editChallengeId: data.editChallengeId,
-        createdAt: data.createdAt || null,
-        updatedAt: data.updatedAt || null,
-      } satisfies GuestbookReply;
-    });
-    replies.sort((a, b) => (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0));
-    onReplies(replies);
+  return onSnapshot(guestbookRepliesQuery(targetUsername), (snapshot) => {
+    onPage(createPage(snapshot.docs, mapGuestbookReply));
   }, onError);
+}
+
+export async function fetchNextGuestbookRepliesPage(
+  targetUsername: string,
+  cursor: GuestbookPageCursor,
+): Promise<GuestbookPage<GuestbookReply>> {
+  const snapshot = await getDocs(guestbookRepliesQuery(targetUsername, cursor));
+  return createPage(snapshot.docs, mapGuestbookReply);
 }
 
 export async function addGuestbookReply(
   reply: Omit<GuestbookReply, 'id' | 'createdAt' | 'updatedAt' | 'hasEditPassword' | 'editChallengeId'>,
   editPassword?: string,
 ): Promise<void> {
-  const replyRef = doc(collection(db, 'guestbookReplies'));
-  const hasEditPassword = !reply.authorUid && Boolean(editPassword);
-  const batch = writeBatch(db);
-  batch.set(replyRef, {
-    ...reply,
-    hasEditPassword,
-    createdAt: serverTimestamp(),
+  const callable = httpsCallable<{
+    entryId: string;
+    targetUsername: string;
+    authorPhotoUrl: string | null;
+    authorName: string;
+    content: string;
+    editPassword?: string;
+  }, {id: string}>(getFunctions(app, 'asia-northeast3'), 'submitGuestbookReply');
+  await callable({
+    entryId: reply.entryId,
+    targetUsername: reply.targetUsername,
+    authorPhotoUrl: reply.authorPhotoUrl,
+    authorName: reply.authorName,
+    content: reply.content,
+    ...(editPassword ? { editPassword } : {}),
   });
-
-  if (hasEditPassword && editPassword) {
-    batch.set(doc(db, 'guestbookReplySecrets', replyRef.id), {
-      targetUsername: reply.targetUsername,
-      passwordHash: await hashGuestbookPassword(replyRef.id, editPassword),
-      createdAt: serverTimestamp(),
-    });
-  }
-  await batch.commit();
 }
 
 export async function updateGuestbookReplyAsUser(

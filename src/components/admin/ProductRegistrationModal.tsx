@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X, Plus, FileText } from 'lucide-react';
 import { useStore, type ProductItem } from '../../store/useStore';
 import { uploadPrivateDigitalProductFile } from '../../services/storageService';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 
 interface ProductRegistrationModalProps {
   isOpen: boolean;
@@ -21,12 +22,14 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
   const language = useStore((state) => state.language);
   const user = useStore((state) => state.user);
   const tr = (ko: string, en: string) => language === 'ko' ? ko : en;
-  const [name, setName] = useState(initialProduct?.name || (salesType === 'digital_file' ? '전자책' : '상품'));
-  const [price, setPrice] = useState<number>(initialProduct?.price ?? 50000);
+  const [name, setName] = useState(initialProduct?.name ?? '');
+  const [price, setPrice] = useState<number | ''>(initialProduct?.price ?? '');
   const [fileName, setFileName] = useState(initialProduct?.fileName || '');
   const [filePath, setFilePath] = useState(initialProduct?.filePath || '');
-  const [shippingFee, setShippingFee] = useState<number>(initialProduct?.shippingFee ?? 3000);
+  const [shippingFee, setShippingFee] = useState<number | ''>(initialProduct?.shippingFee ?? '');
+  const [stock, setStock] = useState<number | ''>(initialProduct?.stock ?? '');
   const [isUploading, setIsUploading] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   // Optional checkbox states matching Screenshot 3
   const getDiscountRate = (product?: ProductItem) => {
@@ -34,7 +37,7 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
     return Math.round((1 - product.discountPrice / product.price) * 100);
   };
   const [showDiscount, setShowDiscount] = useState(getDiscountRate(initialProduct) > 0);
-  const [discountRate, setDiscountRate] = useState<number>(getDiscountRate(initialProduct));
+  const [discountRate, setDiscountRate] = useState<number | ''>(getDiscountRate(initialProduct));
 
   const [showOrderNotes, setShowOrderNotes] = useState(!!initialProduct?.orderNote);
   const [orderNote, setOrderNote] = useState(initialProduct?.orderNote || '');
@@ -42,17 +45,20 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
   useEffect(() => {
     if (!isOpen) return;
 
-    setName(initialProduct?.name || (salesType === 'digital_file' ? '전자책' : '상품'));
-    setPrice(initialProduct?.price ?? 50000);
+    setName(initialProduct?.name ?? '');
+    setPrice(initialProduct?.price ?? '');
     setFileName(initialProduct?.fileName || '');
     setFilePath(initialProduct?.filePath || '');
-    setShippingFee(initialProduct?.shippingFee ?? 3000);
+    setShippingFee(initialProduct?.shippingFee ?? '');
+    setStock(initialProduct?.stock ?? '');
     const initialDiscountRate = getDiscountRate(initialProduct);
     setShowDiscount(initialDiscountRate > 0);
     setDiscountRate(initialDiscountRate);
     setShowOrderNotes(!!initialProduct?.orderNote);
     setOrderNote(initialProduct?.orderNote || '');
   }, [initialProduct, isOpen, salesType]);
+
+  useModalFocusTrap(isOpen, dialogRef, onClose);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -75,11 +81,15 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
   };
 
   const handleSave = () => {
+    const normalizedPrice = Number(price);
+    const normalizedDiscountRate = Number(discountRate);
+    const normalizedStock = Number(stock);
+    const normalizedShippingFee = Number(shippingFee);
     if (!name.trim()) {
       alert('상품명을 입력해주세요.');
       return;
     }
-    if (!Number.isSafeInteger(price) || price < 100) {
+    if (price === '' || !Number.isSafeInteger(normalizedPrice) || normalizedPrice < 100) {
       alert('상품 가격은 100원 이상으로 입력해주세요.');
       return;
     }
@@ -87,13 +97,21 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
       alert('구매자에게 전달할 파일을 업로드해주세요.');
       return;
     }
-    if (showDiscount && (discountRate < 1 || discountRate > 99)) {
+    if (showDiscount && (discountRate === '' || normalizedDiscountRate < 1 || normalizedDiscountRate > 99)) {
       alert('할인율은 1~99% 사이로 입력해주세요.');
+      return;
+    }
+    if (stock === '' || !Number.isSafeInteger(normalizedStock) || normalizedStock < 0) {
+      alert('재고 수량을 0개 이상으로 입력해주세요.');
+      return;
+    }
+    if (salesType === 'product' && (shippingFee === '' || !Number.isSafeInteger(normalizedShippingFee) || normalizedShippingFee < 0)) {
+      alert('배송비를 0원 이상으로 입력해주세요.');
       return;
     }
 
     const calculatedDiscountPrice = showDiscount
-      ? Math.round(price * (1 - discountRate / 100))
+      ? Math.round(normalizedPrice * (1 - normalizedDiscountRate / 100))
       : undefined;
 
     if (calculatedDiscountPrice !== undefined && calculatedDiscountPrice < 100) {
@@ -104,12 +122,12 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
     onRegister({
       id: initialProduct?.id || `prod-${Date.now()}`,
       name,
-      price,
+      price: normalizedPrice,
       fileName,
       filePath,
       discountPrice: calculatedDiscountPrice,
-      stock: initialProduct?.stock ?? 10,
-      shippingFee: salesType === 'product' ? Math.max(0, Math.floor(shippingFee)) : undefined,
+      stock: normalizedStock,
+      shippingFee: salesType === 'product' ? normalizedShippingFee : undefined,
       orderNote: showOrderNotes ? orderNote : undefined
     });
     onClose();
@@ -119,15 +137,24 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4 font-sans overflow-y-auto">
-      <div className="bg-white rounded-3xl w-full max-w-lg shadow-2xl relative overflow-hidden animate-in fade-in zoom-in-95 border border-gray-200 my-auto p-6 sm:p-8 space-y-6">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="product-registration-title"
+        tabIndex={-1}
+        className="bg-white rounded-3xl w-full max-w-lg shadow-2xl relative overflow-hidden animate-in fade-in zoom-in-95 border border-gray-200 my-auto p-6 sm:p-8 space-y-6"
+      >
         
         {/* Modal Header */}
         <div className="flex items-center justify-between border-b border-gray-100 pb-4">
-          <h2 className="text-xl font-black text-gray-900 tracking-tight">
+          <h2 id="product-registration-title" className="text-xl font-black text-gray-900 tracking-tight">
             {initialProduct ? tr('상품 수정', 'Edit product') : tr('상품 등록', 'Product registration')}
           </h2>
           <button
+            type="button"
             onClick={onClose}
+            aria-label={tr('상품 등록창 닫기', 'Close product registration')}
             className="p-1.5 text-gray-400 hover:text-black rounded-full hover:bg-gray-100 transition cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -139,12 +166,13 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
           
           {/* Product Name* */}
           <div className="space-y-1">
-            <label className="block text-xs font-bold text-gray-600">{tr('상품명', 'Product name')}<span className="text-red-500">*</span></label>
+            <label htmlFor="product-name" className="block text-xs font-bold text-gray-600">{tr('상품명', 'Product name')}<span className="text-red-500">*</span></label>
             <input
+              id="product-name"
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="전자책"
+              placeholder={salesType === 'digital_file' ? tr('예: 전자책', 'e.g. E-book') : tr('상품명을 입력하세요', 'Enter a product name')}
               className="w-full p-3.5 border border-gray-300 rounded-xl text-xs font-bold text-gray-900 focus:ring-2 focus:ring-black placeholder-gray-400"
             />
           </div>
@@ -152,17 +180,18 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
           {/* Sales Price* */}
           <div className="space-y-1">
             <div className="flex items-center gap-1">
-              <label className="block text-xs font-bold text-gray-600">{tr('판매 가격', 'Sales price')}<span className="text-red-500">*</span></label>
+              <label htmlFor="product-price" className="block text-xs font-bold text-gray-600">{tr('판매 가격', 'Sales price')}<span className="text-red-500">*</span></label>
               <span className="w-4 h-4 rounded-full border border-gray-300 text-gray-400 flex items-center justify-center text-[10px]">i</span>
             </div>
             <div className="relative">
               <input
+                id="product-price"
                 type="number"
                 min={100}
                 step={100}
                 value={price}
-                onChange={(e) => setPrice(Number(e.target.value))}
-                placeholder="50000"
+                onChange={(e) => setPrice(e.target.value === '' ? '' : Number(e.target.value))}
+                placeholder={tr('가격 입력', 'Enter price')}
                 className="w-full p-3.5 border border-gray-300 rounded-xl text-xs font-bold text-gray-900 focus:ring-2 focus:ring-black pr-14 placeholder-gray-400"
               />
               <span className="absolute right-3.5 top-3 text-xs font-extrabold text-gray-800 pointer-events-none">KRW</span>
@@ -174,14 +203,14 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
           {salesType === 'digital_file' && (
           <div className="space-y-1.5">
             <div className="flex items-center gap-1">
-              <label className="block text-xs font-bold text-gray-600">{tr('파일 업로드', 'Upload files')}<span className="text-red-500">*</span></label>
+              <span className="block text-xs font-bold text-gray-600">{tr('파일 업로드', 'Upload files')}<span className="text-red-500">*</span></span>
               <span className="w-4 h-4 rounded-full border border-gray-300 text-gray-400 flex items-center justify-center text-[10px]">i</span>
             </div>
 
             <label className={`w-full py-3.5 bg-[#2B2D31] hover:bg-black text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-2 shadow-xs ${isUploading ? 'cursor-wait opacity-60' : 'cursor-pointer'}`}>
               <Plus className="w-4 h-4" />
               <span>{isUploading ? '업로드 중...' : tr('+ 파일 추가', '+ Add file')}</span>
-              <input type="file" onChange={handleFileUpload} disabled={isUploading} className="hidden" />
+              <input type="file" onChange={handleFileUpload} disabled={isUploading} aria-label={tr('상품 파일 선택', 'Choose product file')} className="sr-only" />
             </label>
 
             {fileName && (
@@ -216,18 +245,19 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
                   <div className="relative">
                     <input
                       type="number"
+                      aria-label="할인율"
                       min={1}
                       max={99}
-                      value={discountRate || ''}
-                      onChange={(e) => setDiscountRate(Math.min(99, Math.max(0, Number(e.target.value))))}
+                      value={discountRate}
+                      onChange={(e) => setDiscountRate(e.target.value === '' ? '' : Number(e.target.value))}
                       placeholder="할인율 입력"
                       className="w-full rounded-xl border border-gray-300 p-2.5 pr-10 text-xs font-bold text-gray-900"
                     />
                     <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-black text-gray-700">%</span>
                   </div>
-                  {discountRate > 0 && (
+                  {Number(discountRate) > 0 && Number(price) > 0 && (
                     <p className="text-[11px] font-semibold text-gray-500">
-                      할인 적용가 <span className="font-black text-gray-900">{Math.round(price * (1 - discountRate / 100)).toLocaleString()}원</span>
+                      할인 적용가 <span className="font-black text-gray-900">{Math.round(Number(price) * (1 - Number(discountRate) / 100)).toLocaleString()}원</span>
                     </p>
                   )}
                 </div>
@@ -236,14 +266,17 @@ export const ProductRegistrationModal: React.FC<ProductRegistrationModalProps> =
 
             {/* 2. Stock Quantity / Shipping */}
             <div className="grid grid-cols-2 gap-3">
-              <div className="flex items-center justify-between rounded-xl bg-gray-50 px-3 py-2.5">
-                <span>{tr('재고 수량', 'Stock quantity')}</span>
-                <span className="font-black text-gray-900">{initialProduct?.stock ?? 10}개 <span className="ml-1 text-[10px] font-semibold text-gray-400">고정</span></span>
-              </div>
-              {salesType === 'product' && <label className="space-y-1">
-                <span className="block text-xs font-bold text-gray-600">{tr('배송비', 'Shipping fee')}</span>
+              <label className="space-y-1">
+                <span className="block text-xs font-bold text-gray-600">{tr('재고 수량', 'Stock quantity')}<span className="text-red-500">*</span></span>
                 <div className="relative">
-                  <input type="number" min={0} step={100} value={shippingFee} onChange={(event) => setShippingFee(Math.max(0, Number(event.target.value) || 0))} className="w-full rounded-xl border border-gray-300 p-3 pr-9 text-right text-xs font-bold text-gray-900 focus:ring-2 focus:ring-black" />
+                  <input type="number" aria-label="재고 수량" min={0} step={1} value={stock} onChange={(event) => setStock(event.target.value === '' ? '' : Number(event.target.value))} placeholder={tr('직접 입력', 'Enter stock')} className="w-full rounded-xl border border-gray-300 p-3 pr-9 text-right text-xs font-bold text-gray-900 placeholder:text-gray-300 focus:ring-2 focus:ring-black" />
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-gray-400">개</span>
+                </div>
+              </label>
+              {salesType === 'product' && <label className="space-y-1">
+                <span className="block text-xs font-bold text-gray-600">{tr('배송비', 'Shipping fee')}<span className="text-red-500">*</span></span>
+                <div className="relative">
+                  <input type="number" aria-label="배송비" min={0} step={100} value={shippingFee} onChange={(event) => setShippingFee(event.target.value === '' ? '' : Number(event.target.value))} placeholder={tr('무료배송은 0', '0 for free shipping')} className="w-full rounded-xl border border-gray-300 p-3 pr-9 text-right text-xs font-bold text-gray-900 placeholder:text-gray-300 focus:ring-2 focus:ring-black" />
                   <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-gray-400">원</span>
                 </div>
               </label>}

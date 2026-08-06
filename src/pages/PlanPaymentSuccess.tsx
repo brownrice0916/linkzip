@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, LoaderCircle, XCircle } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
+import { parseTossPaymentCallback } from '../domain/paymentCallback';
 import { confirmTossMembershipPayment, type MembershipPaymentConfirmation } from '../services/membershipService';
 import { useStore } from '../store/useStore';
+import { clearPendingTossPayment } from '../services/tossPaymentService';
 
 export default function PlanPaymentSuccess() {
   const [params] = useSearchParams();
@@ -10,15 +12,14 @@ export default function PlanPaymentSuccess() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    const paymentKey = params.get('paymentKey') || '';
-    const orderId = params.get('orderId') || '';
-    const amount = Number(params.get('amount'));
-    if (!paymentKey || !orderId || !Number.isSafeInteger(amount) || amount <= 0) {
+    const callback = parseTossPaymentCallback(params, 'membership');
+    if (!callback) {
       setError('결제 승인 정보가 올바르지 않습니다.');
       return;
     }
-    void confirmTossMembershipPayment(paymentKey, orderId, amount)
+    void confirmTossMembershipPayment(callback.paymentKey, callback.orderId, callback.amount)
       .then((confirmation) => {
+        clearPendingTossPayment(callback.orderId);
         useStore.setState({
           membershipPlan: confirmation.planId,
           membershipPeriodEndsAt: confirmation.periodEndsAt,

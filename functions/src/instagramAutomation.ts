@@ -206,6 +206,24 @@ export function extractInstagramInboundEvents(
     for (const rawChange of changes) {
       if (!rawChange || typeof rawChange !== "object") continue;
       const change = rawChange as Record<string, unknown>;
+      if (change.field === "messages") {
+        // Instagram Login webhook samples (and current Graph versions) can
+        // deliver messages as entry.changes[].value instead of the legacy
+        // entry.messaging[] envelope. Support both formats so a version
+        // upgrade cannot silently turn every inbound DM into received: 0.
+        const value = objectValue(change.value);
+        const message = objectValue(value?.message);
+        const sender = objectValue(value?.sender);
+        const recipient = objectValue(value?.recipient);
+        const text = stringValue(message?.text);
+        const sourceId = stringValue(message?.mid);
+        const senderId = stringValue(sender?.id);
+        const recipientId = stringValue(recipient?.id) || entryId;
+        if (message?.is_echo !== true && text && sourceId && senderId && recipientId) {
+          result.push({kind: "message", sourceId, senderId, recipientId, text});
+        }
+        continue;
+      }
       if (change.field !== "comments" && change.field !== "live_comments") continue;
       const value = objectValue(change.value);
       const from = objectValue(value?.from);

@@ -1,116 +1,86 @@
 import {
   collection,
   doc,
-  getDoc,
   getDocs,
-  increment,
-  onSnapshot,
-  setDoc,
-  type Unsubscribe,
+  limit,
+  orderBy,
+  query,
+  startAfter,
+  where,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { getFunctions, httpsCallable } from 'firebase/functions';
+import { app, db } from '../lib/firebase';
 import type { AnalyticsDailyItem } from '../store/useStore';
-import { shouldRecordAnalytics, toLocalDateKey } from '../domain/analytics';
-
-const localDateKey = () => toLocalDateKey(new Date());
+import {
+  ANALYTICS_PAGE_SIZE,
+  normalizeAnalyticsDateRange,
+  shouldRecordAnalytics,
+  sliceAnalyticsPage,
+} from '../domain/analytics';
 
 export async function recordPageView(ownerUid: string): Promise<void> {
   if (!shouldRecordAnalytics()) return;
-  const date = localDateKey();
-  await Promise.all([
-    setDoc(doc(db, 'analytics', ownerUid), { pageViews: increment(1) }, { merge: true }),
-    setDoc(doc(db, 'analytics', ownerUid, 'daily', date), {
-      date,
-      views: increment(1),
-      clicks: increment(0),
-    }, { merge: true }),
-  ]);
+  const callable = httpsCallable<{
+    ownerUid: string;
+    eventType: 'view';
+  }, {recorded: boolean}>(getFunctions(app, 'asia-northeast3'), 'recordPublicAnalytics');
+  await callable({ ownerUid, eventType: 'view' });
 }
 
 export async function recordPublicLinkClick(ownerUid: string, linkId: string): Promise<void> {
   if (!shouldRecordAnalytics()) return;
-  const date = localDateKey();
-  await Promise.all([
-    setDoc(doc(db, 'analytics', ownerUid, 'links', linkId), {
-      linkId,
-      clicks: increment(1),
-      updatedAt: new Date().toISOString(),
-    }, { merge: true }),
-    setDoc(doc(db, 'analytics', ownerUid, 'daily', date), {
-      date,
-      views: increment(0),
-      clicks: increment(1),
-      linkClicks: {
-        [linkId]: increment(1),
-      },
-    }, { merge: true }),
-  ]);
+  const callable = httpsCallable<{
+    ownerUid: string;
+    eventType: 'click';
+    linkId: string;
+  }, {recorded: boolean}>(getFunctions(app, 'asia-northeast3'), 'recordPublicAnalytics');
+  await callable({ ownerUid, eventType: 'click', linkId });
 }
 
-export async function getAnalytics(ownerUid: string): Promise<{
-  pageViews: number;
-  daily: AnalyticsDailyItem[];
-  linkClicks: Record<string, number>;
-}> {
-  const [userSnapshot, dailySnapshot, linksSnapshot] = await Promise.all([
-    getDoc(doc(db, 'analytics', ownerUid)),
-    getDocs(collection(db, 'analytics', ownerUid, 'daily')),
-    getDocs(collection(db, 'analytics', ownerUid, 'links')),
-  ]);
+export type AnalyticsPageCursor = QueryDocumentSnapshot<DocumentData>;
 
-  const daily = dailySnapshot.docs
-    .map((item) => item.data() as AnalyticsDailyItem)
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .slice(-400);
-  const linkClicks = Object.fromEntries(
-    linksSnapshot.docs.map((item) => [item.id, Number(item.data().clicks || 0)]),
-  );
+export type AnalyticsPage = {
+  daily: AnalyticsDailyItem[];
+  cursor: AnalyticsPageCursor | null;
+  hasMore: boolean;
+};
+
+export async function fetchAnalyticsPage(
+  ownerUid: string,
+  startDate: string,
+  endDate: string,
+  cursor?: AnalyticsPageCursor | null,
+): Promise<AnalyticsPage> {
+  const normalizedRange = normalizeAnalyticsDateRange(startDate, endDate);
+  const constraints = [
+    where('date', '>=', normalizedRange.startDate),
+    where('date', '<=', normalizedRange.endDate),
+    orderBy('date', 'desc'),
+    ...(cursor ? [startAfter(cursor)] : []),
+    limit(ANALYTICS_PAGE_SIZE + 1),
+  ];
+  const snapshot = await getDocs(query(
+    collection(db, 'analytics', ownerUid, 'daily'),
+    ...constraints,
+  ));
+  const sliced = sliceAnalyticsPage(snapshot.docs);
 
   return {
-    pageViews: Number(userSnapshot.data()?.pageViews || 0),
-    daily,
-    linkClicks,
+    daily: sliced.items.map((item) => {
+      const data = item.data() as Partial<AnalyticsDailyItem>;
+      return {
+        date: typeof data.date === 'string' ? data.date : item.id,
+        views: Number(data.views || 0),
+        clicks: Number(data.clicks || 0),
+        ...(data.linkClicks ? { linkClicks: data.linkClicks } : {}),
+      };
+    }),
+    cursor: sliced.items.at(-1) || null,
+    hasMore: sliced.hasMore,
   };
-}
-
-export function subscribeToAnalytics(
-  ownerUid: string,
-  onAnalytics: (analytics: {
-    pageViews: number;
-    daily: AnalyticsDailyItem[];
-    linkClicks: Record<string, number>;
-  }) => void,
-  onError?: (error: Error) => void,
-): Unsubscribe {
-  let pageViews = 0;
-  let daily: AnalyticsDailyItem[] = [];
-  let linkClicks: Record<string, number> = {};
-
-  const emit = () => onAnalytics({ pageViews, daily, linkClicks });
-  const handleError = (error: Error) => onError?.(error);
-
-  const unsubscribers = [
-    onSnapshot(doc(db, 'analytics', ownerUid), (snapshot) => {
-      pageViews = Number(snapshot.data()?.pageViews || 0);
-      emit();
-    }, handleError),
-    onSnapshot(collection(db, 'analytics', ownerUid, 'daily'), (snapshot) => {
-      daily = snapshot.docs
-        .map((item) => item.data() as AnalyticsDailyItem)
-        .sort((a, b) => a.date.localeCompare(b.date))
-        .slice(-400);
-      emit();
-    }, handleError),
-    onSnapshot(collection(db, 'analytics', ownerUid, 'links'), (snapshot) => {
-      linkClicks = Object.fromEntries(
-        snapshot.docs.map((item) => [item.id, Number(item.data().clicks || 0)]),
-      );
-      emit();
-    }, handleError),
-  ];
-
-  return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
 }
 
 export async function resetAnalyticsData(ownerUid: string): Promise<void> {

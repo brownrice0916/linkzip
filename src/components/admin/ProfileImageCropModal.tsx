@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Image as ImageIcon, Minus, Plus, X } from "lucide-react";
+import { useModalFocusTrap } from "../../hooks/useModalFocusTrap";
 
 interface ProfileImageCropModalProps {
   isOpen: boolean;
@@ -20,23 +21,27 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
   onClose,
   onApply,
 }) => {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ pointerId: number; x: number; y: number; offsetX: number; offsetY: number } | null>(null);
+  // Live pointers, so two fingers on a touch screen can pinch instead of pan.
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{ distance: number; zoom: number } | null>(null);
   const [naturalSize, setNaturalSize] = useState({ width: 1, height: 1 });
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [saving, setSaving] = useState(false);
+  const closeDialog = useCallback(() => {
+    if (!saving) onClose();
+  }, [onClose, saving]);
 
   useEffect(() => {
     if (!isOpen) return;
     setZoom(1);
     setOffset({ x: 0, y: 0 });
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.body.style.overflow = previousOverflow;
-    };
   }, [imageSrc, isOpen]);
+
+  useModalFocusTrap(isOpen, dialogRef, closeDialog);
 
   if (!isOpen) return null;
 
@@ -67,9 +72,22 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
     setOffset((current) => constrainOffset(current, value));
   };
 
+  const pinchDistance = () => {
+    const [a, b] = [...pointersRef.current.values()];
+    if (!a || !b) return 0;
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  };
+
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
+    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointersRef.current.size === 2) {
+      // Second finger down: stop panning and start pinching from here.
+      dragRef.current = null;
+      pinchRef.current = { distance: pinchDistance(), zoom };
+      return;
+    }
     dragRef.current = {
       pointerId: event.pointerId,
       x: event.clientX,
@@ -80,6 +98,18 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (pointersRef.current.has(event.pointerId)) {
+      pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    }
+
+    const pinch = pinchRef.current;
+    if (pinch && pointersRef.current.size >= 2) {
+      event.preventDefault();
+      const distance = pinchDistance();
+      if (pinch.distance > 0 && distance > 0) handleZoom(pinch.zoom * (distance / pinch.distance));
+      return;
+    }
+
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.preventDefault();
@@ -90,7 +120,24 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
   };
 
   const handlePointerEnd = (event: React.PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.delete(event.pointerId);
+    if (pointersRef.current.size < 2) pinchRef.current = null;
     if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null;
+    // Lifting one finger of a pinch hands panning back to the finger still down.
+    const [remaining] = [...pointersRef.current.entries()];
+    if (remaining && !dragRef.current) {
+      dragRef.current = {
+        pointerId: remaining[0],
+        x: remaining[1].x,
+        y: remaining[1].y,
+        offsetX: offset.x,
+        offsetY: offset.y,
+      };
+    }
+  };
+
+  const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    handleZoom(zoom - event.deltaY * 0.002);
   };
 
   const handleApply = async () => {
@@ -129,13 +176,13 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
 
   return createPortal(
     <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
-      <div role="dialog" aria-modal="true" aria-labelledby="profile-crop-title" className="flex max-h-[94dvh] w-full max-w-lg flex-col overflow-hidden rounded-3xl border border-gray-200 bg-white shadow-2xl">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="profile-crop-title" tabIndex={-1} className="flex max-h-[94dvh] w-full max-w-md flex-col overflow-hidden rounded-3xl border border-gray-200 bg-white shadow-2xl">
         <div className="flex items-center justify-between border-b border-gray-100 px-5 py-4">
           <div>
             <h2 id="profile-crop-title" className="text-lg font-black text-gray-950">프로필 이미지 자르기</h2>
             <p className="mt-1 text-xs font-semibold text-gray-500">이미지를 움직이고 확대해서 보일 영역을 맞춰 주세요.</p>
           </div>
-          <button type="button" onClick={onClose} disabled={saving} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-gray-100 hover:text-black" aria-label="프로필 이미지 자르기 닫기"><X className="h-5 w-5" /></button>
+          <button type="button" onClick={closeDialog} disabled={saving} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-gray-100 hover:text-black" aria-label="프로필 이미지 자르기 닫기"><X className="h-5 w-5" /></button>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
@@ -146,6 +193,7 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
+            onWheel={handleWheel}
           >
             <img
               src={imageSrc}
@@ -160,7 +208,7 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
               }}
             />
             <div className="pointer-events-none absolute inset-0 rounded-full border-[3px] border-white shadow-[0_0_0_999px_rgba(0,0,0,0.42),inset_0_0_0_1px_rgba(0,0,0,0.25)]" />
-            <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center"><span className="rounded-full bg-black/65 px-3 py-1.5 text-[11px] font-bold text-white">드래그해서 위치 이동</span></div>
+            <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center"><span className="rounded-full bg-black/65 px-3 py-1.5 text-[11px] font-bold text-white">드래그해서 이동 · 두 손가락으로 확대</span></div>
           </div>
 
           <div className="mt-5 flex items-center gap-3">
@@ -174,7 +222,7 @@ export const ProfileImageCropModal: React.FC<ProfileImageCropModalProps> = ({
         </div>
 
         <div className="grid grid-cols-2 gap-3 border-t border-gray-100 p-5">
-          <button type="button" onClick={onClose} disabled={saving} className="h-12 cursor-pointer rounded-2xl border border-gray-300 bg-white text-sm font-black text-gray-700 hover:bg-gray-50 disabled:cursor-wait">취소</button>
+          <button type="button" onClick={closeDialog} disabled={saving} className="h-12 cursor-pointer rounded-2xl border border-gray-300 bg-white text-sm font-black text-gray-700 hover:bg-gray-50 disabled:cursor-wait">취소</button>
           <button type="button" onClick={handleApply} disabled={saving} className="h-12 cursor-pointer rounded-2xl bg-black text-sm font-black text-white hover:bg-gray-800 disabled:cursor-wait disabled:bg-gray-300">{saving ? "저장 중..." : "적용"}</button>
         </div>
       </div>

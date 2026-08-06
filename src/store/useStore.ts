@@ -8,6 +8,9 @@ export interface SocialLink {
   id: string;
   platform: string;
   url?: string;
+  /** Per-icon circle fill. Transparent until the user picks one. */
+  backgroundColor?: string;
+  backgroundOpacity?: number;
 }
 
 export interface DonationConfig {
@@ -133,7 +136,7 @@ export interface MapConfig {
 
 export interface CustomLink {
   id: string;
-  type?: 'link' | 'image' | 'collection' | 'donation' | 'file' | 'sns' | 'notice' | 'customer_info' | 'anonymous_message' | 'sales' | 'reservation' | 'affiliate_product' | 'map';
+  type?: 'link' | 'image' | 'collection' | 'donation' | 'file' | 'sns' | 'notice' | 'customer_info' | 'anonymous_message' | 'sales' | 'reservation' | 'affiliate_product' | 'map' | 'search';
   blockKind?: string; // Block picker identity used by the admin card header.
   title: string;
   publicTitle?: string;
@@ -219,8 +222,16 @@ export interface DesignSettings {
   pageTextColor?: string;
   pageTextOpacity?: number;
   backgroundOpacity?: number;
+  backgroundStyle?: 'fill' | 'gradient' | 'pattern' | 'image' | 'video';
+  backgroundGradient?: 'sunset' | 'ocean' | 'lavender' | 'mint' | 'midnight';
+  backgroundPattern?: 'dots' | 'grid' | 'waves' | 'checker' | 'sprinkles';
+  backgroundPatternColor?: string;
   backgroundImageUrl?: string;
   backgroundImageFit?: 'cover' | 'contain' | 'tile';
+  backgroundVideoUrl?: string;
+  backgroundVideoBlur?: number;
+  textScale?: 'sm' | 'md' | 'lg';
+  textScalePercent?: number;
   sticker?: string;
   stickerX?: number;
   stickerY?: number;
@@ -259,14 +270,12 @@ export interface StorefrontSettings {
   products?: StorefrontProductItem[];
 }
 
-export interface StorefrontProductItem {
-  id: string;
-  name: string;
-  price: number;
+export interface StorefrontProductItem extends ProductItem {
   description?: string;
   imageUrl?: string;
-  stock?: number;
-  shippingFee?: number;
+  // Kept for backwards compatibility with storefront items created before the
+  // internal checkout flow. New products always use the same ProductItem
+  // structure as a sales block.
   externalPurchaseUrl?: string;
   productType?: 'digital_file' | 'product';
 }
@@ -282,6 +291,7 @@ export interface UserProfile {
   showEmail?: boolean;
   showBio?: boolean;
   profileLayout?: 'classic' | 'hero' | 'avatar-hero' | 'banner' | 'cutout' | 'shape';
+  heroImageFit?: 'contain' | 'cover';
   titleStyle?: 'text' | 'logo';
   logoUrl?: string;
   titleColor?: string;
@@ -345,8 +355,16 @@ export interface AppStateSnapshot {
   pageTextColor?: string;
   pageTextOpacity?: number;
   backgroundOpacity?: number;
+  backgroundStyle?: 'fill' | 'gradient' | 'pattern' | 'image' | 'video';
+  backgroundGradient?: 'sunset' | 'ocean' | 'lavender' | 'mint' | 'midnight';
+  backgroundPattern?: 'dots' | 'grid' | 'waves' | 'checker' | 'sprinkles';
+  backgroundPatternColor?: string;
   backgroundImageUrl?: string;
   backgroundImageFit?: 'cover' | 'contain' | 'tile';
+  backgroundVideoUrl?: string;
+  backgroundVideoBlur?: number;
+  textScale?: 'sm' | 'md' | 'lg';
+  textScalePercent?: number;
   sticker?: string;
   stickerX?: number;
   stickerY?: number;
@@ -402,8 +420,16 @@ interface AppState {
   pageTextColor?: string;
   pageTextOpacity?: number;
   backgroundOpacity?: number;
+  backgroundStyle?: 'fill' | 'gradient' | 'pattern' | 'image' | 'video';
+  backgroundGradient?: 'sunset' | 'ocean' | 'lavender' | 'mint' | 'midnight';
+  backgroundPattern?: 'dots' | 'grid' | 'waves' | 'checker' | 'sprinkles';
+  backgroundPatternColor?: string;
   backgroundImageUrl?: string;
   backgroundImageFit?: 'cover' | 'contain' | 'tile';
+  backgroundVideoUrl?: string;
+  backgroundVideoBlur?: number;
+  textScale?: 'sm' | 'md' | 'lg';
+  textScalePercent?: number;
   sticker?: string;
   stickerX?: number;
   stickerY?: number;
@@ -500,8 +526,16 @@ const getSnapshotFromState = (state: any): AppStateSnapshot => ({
   pageTextColor: state.pageTextColor,
   pageTextOpacity: state.pageTextOpacity,
   backgroundOpacity: state.backgroundOpacity,
+  backgroundStyle: state.backgroundStyle,
+  backgroundGradient: state.backgroundGradient,
+  backgroundPattern: state.backgroundPattern,
+  backgroundPatternColor: state.backgroundPatternColor,
   backgroundImageUrl: state.backgroundImageUrl,
   backgroundImageFit: state.backgroundImageFit,
+  backgroundVideoUrl: state.backgroundVideoUrl,
+  backgroundVideoBlur: state.backgroundVideoBlur,
+  textScale: state.textScale,
+  textScalePercent: state.textScalePercent,
   sticker: state.sticker,
   stickerX: state.stickerX,
   stickerY: state.stickerY,
@@ -535,8 +569,16 @@ const getWorkspaceFromState = (state: any, id = state.activeProfileId || 'primar
     pageTextColor: state.pageTextColor,
     pageTextOpacity: state.pageTextOpacity,
     backgroundOpacity: state.backgroundOpacity,
+    backgroundStyle: state.backgroundStyle,
+    backgroundGradient: state.backgroundGradient,
+    backgroundPattern: state.backgroundPattern,
+    backgroundPatternColor: state.backgroundPatternColor,
     backgroundImageUrl: state.backgroundImageUrl,
     backgroundImageFit: state.backgroundImageFit,
+    backgroundVideoUrl: state.backgroundVideoUrl,
+    backgroundVideoBlur: state.backgroundVideoBlur,
+    textScale: state.textScale,
+    textScalePercent: state.textScalePercent,
     sticker: state.sticker,
     stickerX: state.stickerX,
     stickerY: state.stickerY,
@@ -581,8 +623,16 @@ const getStateFromWorkspace = (workspace: ProfileWorkspace) => {
   pageTextColor: usePresetDefaults ? preset.pageTextColor : (workspace.design?.pageTextColor || preset.pageTextColor),
   pageTextOpacity: usePresetDefaults ? preset.pageTextOpacity : (workspace.design?.pageTextOpacity ?? preset.pageTextOpacity),
   backgroundOpacity: usePresetDefaults ? preset.backgroundOpacity : (workspace.design?.backgroundOpacity ?? preset.backgroundOpacity),
+  backgroundStyle: workspace.design?.backgroundStyle || (workspace.design?.backgroundVideoUrl ? 'video' : workspace.design?.backgroundImageUrl ? 'image' : 'fill'),
+  backgroundGradient: workspace.design?.backgroundGradient || 'sunset',
+  backgroundPattern: workspace.design?.backgroundPattern || 'dots',
+  backgroundPatternColor: workspace.design?.backgroundPatternColor || '#912222',
   backgroundImageUrl: workspace.design?.backgroundImageUrl || '',
   backgroundImageFit: workspace.design?.backgroundImageFit || 'cover',
+  backgroundVideoUrl: workspace.design?.backgroundVideoUrl || '',
+  backgroundVideoBlur: Math.max(0, Math.min(20, workspace.design?.backgroundVideoBlur ?? 0)),
+  textScale: workspace.design?.textScale || 'md',
+  textScalePercent: Math.max(80, Math.min(140, workspace.design?.textScalePercent ?? ({ sm: 90, md: 100, lg: 115 }[workspace.design?.textScale || 'md']))),
   sticker: usePresetDefaults ? preset.sticker : (workspace.design?.sticker ?? preset.sticker),
   stickerX: workspace.design?.stickerX ?? 62,
   stickerY: workspace.design?.stickerY ?? 22,
@@ -657,7 +707,7 @@ export const useStore = create<AppState>((set) => ({
   templateValue: 'minimalist',
   socialLinks: [],
   customLinks: [],
-  profile: { name: '', username: '', bio: '', avatarUrl: '', hideWatermark: false },
+  profile: { name: '', username: '', bio: '', avatarUrl: '', hideWatermark: false, heroImageFit: 'contain' },
   profileWorkspaces: [],
   activeProfileId: 'primary',
 
@@ -670,8 +720,16 @@ export const useStore = create<AppState>((set) => ({
   buttonTextOpacity: 100,
   pageTextOpacity: 100,
   backgroundOpacity: 100,
+  backgroundStyle: 'fill',
+  backgroundGradient: 'sunset',
+  backgroundPattern: 'dots',
+  backgroundPatternColor: '#912222',
   backgroundImageUrl: '',
   backgroundImageFit: 'cover',
+  backgroundVideoUrl: '',
+  backgroundVideoBlur: 0,
+  textScale: 'md',
+  textScalePercent: 100,
   fontFamily: 'Inter',
   titleFontFamily: '',
   sticker: '',
@@ -862,7 +920,7 @@ export const useStore = create<AppState>((set) => ({
       }
       const workspace: ProfileWorkspace = {
         id,
-        profile: { name, username, bio: '', avatarUrl: '', hideWatermark: false, showBio: true },
+        profile: { name, username, bio: '', avatarUrl: '', hideWatermark: false, showBio: true, heroImageFit: 'contain' },
         templateType: 'preset',
         templateValue: 'minimalist',
         socialLinks: [],
@@ -877,8 +935,16 @@ export const useStore = create<AppState>((set) => ({
           buttonTextOpacity: 100,
           pageTextOpacity: 100,
           backgroundOpacity: 100,
+          backgroundStyle: 'fill',
+          backgroundGradient: 'sunset',
+          backgroundPattern: 'dots',
+          backgroundPatternColor: '#912222',
           backgroundImageUrl: '',
           backgroundImageFit: 'cover',
+          backgroundVideoUrl: '',
+          backgroundVideoBlur: 0,
+          textScale: 'md',
+          textScalePercent: 100,
           fontFamily: 'Inter',
         },
         createdAt: new Date().toISOString(),
@@ -1091,8 +1157,16 @@ export const useStore = create<AppState>((set) => ({
 
   cancelChanges: () => set((state) => {
     if (!state.savedSnapshot) return state;
+    // Restoring only the top-level snapshot leaves the active entry of
+    // profileWorkspaces holding the discarded edits, so they come back the next
+    // time anything re-reads that array (workspace switch, save, profile list).
+    // Rebuild it from the restored state, the same way markSaved does.
+    const restoredWorkspace = getWorkspaceFromState({ ...state, ...state.savedSnapshot });
     return {
       ...state.savedSnapshot,
+      profileWorkspaces: state.profileWorkspaces.length > 0
+        ? state.profileWorkspaces.map((workspace) => workspace.id === restoredWorkspace.id ? restoredWorkspace : workspace)
+        : [restoredWorkspace],
       undoStack: [],
       redoStack: [],
       isDirty: false

@@ -1,15 +1,14 @@
 import {
-  addDoc,
   collection,
   deleteDoc,
   doc,
   onSnapshot,
   query,
-  serverTimestamp,
   updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { getFunctions, httpsCallable } from 'firebase/functions';
+import { app, db } from '../lib/firebase';
 
 export interface AnonymousMessage {
   id: string;
@@ -29,13 +28,13 @@ export async function sendAnonymousMessage(
   targetUsername: string,
   content: string,
 ): Promise<void> {
-  await addDoc(messagesCollection(ownerUid), {
-    blockId,
-    targetUsername,
-    content: content.trim(),
-    isRead: false,
-    createdAt: serverTimestamp(),
-  });
+  const callable = httpsCallable<{
+    ownerUid: string;
+    blockId: string;
+    targetUsername: string;
+    content: string;
+  }, {submitted: boolean}>(getFunctions(app, 'asia-northeast3'), 'submitAnonymousMessage');
+  await callable({ ownerUid, blockId, targetUsername, content: content.trim() });
 }
 
 export function subscribeToAnonymousMessages(

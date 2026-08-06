@@ -4,7 +4,15 @@ export interface DesignFontOption {
   font: string;
   badge?: 'bolt' | 'pro';
   category: 'korean' | 'global';
+  /**
+   * Google Fonts axis suffix, for families that publish no 400 weight. Without
+   * it the css2 request 400s and the option silently falls back.
+   */
+  googleAxis?: string;
 }
+
+/** Families that do not come from Google Fonts and are loaded elsewhere. */
+export const SELF_HOSTED_DESIGN_FONTS = new Set(['Pretendard']);
 
 // Keep a small, useful starter set: two Korean-friendly sans fonts and one
 // global default. Free options intentionally have no badge in the picker.
@@ -26,9 +34,20 @@ export const designFonts: DesignFontOption[] = [
   { id: 'Nanum Gothic', name: '나눔고딕 (Nanum Gothic)', font: 'Nanum Gothic', category: 'korean' },
   { id: 'Nanum Myeongjo', name: '나눔명조 (Nanum Myeongjo)', font: 'Nanum Myeongjo', category: 'korean' },
   { id: 'Nanum Pen Script', name: '나눔펜 (Nanum Pen)', font: 'Nanum Pen Script', badge: 'bolt', category: 'korean' },
-  { id: 'Sunflower', name: '해바라기 (Sunflower)', font: 'Sunflower', category: 'korean' },
+  { id: 'Sunflower', name: '해바라기 (Sunflower)', font: 'Sunflower', category: 'korean', googleAxis: 'wght@300' },
   { id: 'Dongle', name: '동글 (Dongle)', font: 'Dongle', badge: 'bolt', category: 'korean' },
   { id: 'Song Myung', name: '송명 (Song Myung)', font: 'Song Myung', category: 'korean' },
+  { id: 'Noto Sans KR', name: '본고딕 (Noto Sans KR)', font: 'Noto Sans KR', category: 'korean' },
+  { id: 'Noto Serif KR', name: '본명조 (Noto Serif KR)', font: 'Noto Serif KR', category: 'korean' },
+  { id: 'Gothic A1', name: '고딕 A1 (Gothic A1)', font: 'Gothic A1', category: 'korean' },
+  { id: 'IBM Plex Sans KR', name: 'IBM 플렉스 KR', font: 'IBM Plex Sans KR', category: 'korean' },
+  { id: 'Bagel Fat One', name: '베이글 팻 (Bagel Fat One)', font: 'Bagel Fat One', category: 'korean' },
+  { id: 'Gasoek One', name: '가속 원 (Gasoek One)', font: 'Gasoek One', category: 'korean' },
+  { id: 'Diphylleia', name: '디필레이아 (Diphylleia)', font: 'Diphylleia', category: 'korean' },
+  { id: 'Gaegu', name: '개구 (Gaegu)', font: 'Gaegu', category: 'korean' },
+  { id: 'Nanum Brush Script', name: '나눔붓 (Nanum Brush)', font: 'Nanum Brush Script', category: 'korean' },
+  { id: 'Kirang Haerang', name: '기랑해랑 (Kirang Haerang)', font: 'Kirang Haerang', category: 'korean' },
+  { id: 'Hi Melody', name: '하이멜로디 (Hi Melody)', font: 'Hi Melody', category: 'korean' },
   { id: 'Albert Sans', name: 'Albert Sans', font: 'Albert Sans', category: 'global' },
   { id: 'Belanosima', name: 'Belanosima', font: 'Belanosima', badge: 'bolt', category: 'global' },
   { id: 'Bricolage Grotesque', name: 'Bricolage Grotesque', font: 'Bricolage Grotesque', badge: 'bolt', category: 'global' },
@@ -55,4 +74,20 @@ export const designFonts: DesignFontOption[] = [
   { id: 'Lora', name: 'Lora', font: 'Lora', badge: 'bolt', category: 'global' },
   { id: 'Space Mono', name: 'Space Mono', font: 'Space Mono', category: 'global' },
   { id: 'Outfit', name: 'Outfit', font: 'Outfit', category: 'global' },
+  { id: 'Plus Jakarta Sans', name: 'Plus Jakarta Sans', font: 'Plus Jakarta Sans', category: 'global' },
+  { id: 'Figtree', name: 'Figtree', font: 'Figtree', category: 'global' },
+  { id: 'Sora', name: 'Sora', font: 'Sora', category: 'global' },
+  { id: 'Onest', name: 'Onest', font: 'Onest', category: 'global' },
+  { id: 'Urbanist', name: 'Urbanist', font: 'Urbanist', category: 'global' },
+  { id: 'Work Sans', name: 'Work Sans', font: 'Work Sans', category: 'global' },
+  { id: 'Quicksand', name: 'Quicksand', font: 'Quicksand', category: 'global' },
+  { id: 'Unbounded', name: 'Unbounded', font: 'Unbounded', category: 'global' },
+  { id: 'Playfair Display', name: 'Playfair Display', font: 'Playfair Display', category: 'global' },
+  { id: 'Instrument Serif', name: 'Instrument Serif', font: 'Instrument Serif', category: 'global' },
+  { id: 'Fraunces', name: 'Fraunces', font: 'Fraunces', category: 'global' },
+  { id: 'DM Serif Display', name: 'DM Serif Display', font: 'DM Serif Display', category: 'global' },
+  { id: 'EB Garamond', name: 'EB Garamond', font: 'EB Garamond', category: 'global' },
+  { id: 'Gloock', name: 'Gloock', font: 'Gloock', category: 'global' },
+  { id: 'Bebas Neue', name: 'Bebas Neue', font: 'Bebas Neue', category: 'global' },
+  { id: 'Anton', name: 'Anton', font: 'Anton', category: 'global' },
 ];

@@ -1,3 +1,3 @@
-// Keep storefront data intact while the beta storefront is temporarily closed.
-// Turning this back on restores the existing editor, profile entry points, and public pages.
-export const STOREFRONT_AVAILABLE = false;
+// Storefront editing and public shop pages are available only on the local Vite
+// development server. Production preserves saved data and shows coming soon.
+export const STOREFRONT_AVAILABLE = import.meta.env.DEV;

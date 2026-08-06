@@ -7,7 +7,6 @@ export type StorefrontProduct = {
   productIndex: number;
   image?: string;
   salesType: 'digital_file' | 'product';
-  externalPurchaseUrl?: string;
 };
 
 export const getStorefrontProducts = (customLinks: CustomLink[]): StorefrontProduct[] =>
@@ -32,8 +31,12 @@ export const getProfileStorefrontProducts = (
         id: storeProduct.id,
         name: storeProduct.name,
         price: storeProduct.price,
+        fileName: storeProduct.fileName,
+        filePath: storeProduct.filePath,
+        fileUrl: storeProduct.fileUrl,
+        discountPrice: storeProduct.discountPrice,
         stock: storeProduct.stock,
-        orderNote: storeProduct.description,
+        orderNote: storeProduct.orderNote || storeProduct.description,
         shippingFee: storeProduct.shippingFee,
       };
       const block: CustomLink = {
@@ -57,7 +60,6 @@ export const getProfileStorefrontProducts = (
         productIndex,
         image: storeProduct.imageUrl,
         salesType: storeProduct.productType || 'product',
-        externalPurchaseUrl: storeProduct.externalPurchaseUrl,
       };
     });
   }

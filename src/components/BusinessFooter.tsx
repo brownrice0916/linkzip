@@ -12,6 +12,7 @@ const BusinessFooter: React.FC<BusinessFooterProps> = ({
   dark = false,
   showBusinessDetails = true,
 }) => {
+  const hasMailOrderNumber = BUSINESS_INFO.mailOrderNumber !== '신고 준비 중';
   const linkClass = compact
     ? 'inline-flex min-h-11 min-w-11 items-center justify-center text-current opacity-75 transition hover:opacity-100 hover:underline'
     : dark
@@ -29,8 +30,8 @@ const BusinessFooter: React.FC<BusinessFooterProps> = ({
         <div className={`mx-auto mt-3 flex max-w-4xl flex-wrap items-center justify-center gap-x-2 gap-y-1 leading-relaxed ${compact ? 'text-[8px] text-current opacity-65' : 'text-xs text-gray-500'}`}>
           <span>상호: {BUSINESS_INFO.businessName}</span><span aria-hidden="true">·</span>
           <span>대표자: {BUSINESS_INFO.representative}</span><span aria-hidden="true">·</span>
-          <span>사업자등록번호: {BUSINESS_INFO.registrationNumber}</span><span aria-hidden="true">·</span>
-          <span>통신판매업 신고: {BUSINESS_INFO.mailOrderNumber}</span>
+          <span>사업자등록번호: {BUSINESS_INFO.registrationNumber}</span>
+          {hasMailOrderNumber && <><span aria-hidden="true">·</span><span>통신판매업 신고: {BUSINESS_INFO.mailOrderNumber}</span></>}
           <span className="basis-full h-0" aria-hidden="true" />
           <span>사업장 주소: {BUSINESS_INFO.address}</span><span aria-hidden="true">·</span>
           <a href={`tel:${BUSINESS_INFO.customerServicePhone.replace(/-/g, '')}`} className={linkClass}>고객센터: {BUSINESS_INFO.customerServicePhone}</a><span aria-hidden="true">·</span>

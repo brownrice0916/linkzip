@@ -3,7 +3,7 @@ import { Check, Crown, Download, LoaderCircle, Sparkles } from 'lucide-react';
 import { BETA_LIFETIME_PREMIUM_GRANT, MEMBERSHIP_PLANS, entitlementsForPlan, membershipCheckoutAmount, workspaceUsage, type MembershipPlan, type MembershipPlanDefinition } from '../../domain/membershipPlans';
 import { useStore } from '../../store/useStore';
 import { createMembershipPaymentOrder, setOwnAdminMembershipPlan } from '../../services/membershipService';
-import { requestTossPayment } from '../../services/tossPaymentService';
+import { isTossPaymentAvailable, requestTossPayment } from '../../services/tossPaymentService';
 import type { MembershipPaymentOrder } from '../../services/membershipService';
 import BankTransferInstructions from '../BankTransferInstructions';
 import { BUSINESS_INFO } from '../../constants/businessInfo';
@@ -35,10 +35,11 @@ const accentStyles: Record<MembershipPlanDefinition['accent'], {
 };
 
 const PlanManagementEditor: React.FC = () => {
+  const tossPaymentAvailable = isTossPaymentAvailable();
   const [annualBilling, setAnnualBilling] = useState(false);
   const [processingPlan, setProcessingPlan] = useState<MembershipPlan | null>(null);
   const [checkoutError, setCheckoutError] = useState('');
-  const [paymentProvider, setPaymentProvider] = useState<'toss' | 'bank_transfer'>('toss');
+  const [paymentProvider, setPaymentProvider] = useState<'toss' | 'bank_transfer'>(() => tossPaymentAvailable ? 'toss' : 'bank_transfer');
   const [depositorName, setDepositorName] = useState('');
   const [buyerContact, setBuyerContact] = useState('');
   const [bankOrder, setBankOrder] = useState<MembershipPaymentOrder | null>(null);
@@ -162,9 +163,10 @@ const PlanManagementEditor: React.FC = () => {
       {!isSiteAdmin && <section className="rounded-[28px] border border-gray-200 bg-white p-5 sm:p-7">
         <p className="text-xs font-black text-gray-900">결제 방법</p>
         <div className="mt-3 grid grid-cols-2 gap-2 rounded-2xl bg-gray-100 p-1">
-          <button type="button" onClick={() => setPaymentProvider('toss')} className={`cursor-pointer rounded-xl py-2.5 text-xs font-black ${paymentProvider === 'toss' ? 'bg-white shadow-sm' : 'text-gray-500'}`}>토스페이먼츠</button>
+          <button type="button" disabled={!tossPaymentAvailable} onClick={() => setPaymentProvider('toss')} className={`rounded-xl py-2.5 text-xs font-black ${!tossPaymentAvailable ? 'cursor-not-allowed text-gray-400 opacity-60' : `cursor-pointer ${paymentProvider === 'toss' ? 'bg-white shadow-sm' : 'text-gray-500'}`}`}>{tossPaymentAvailable ? '토스페이먼츠' : '토스페이먼츠 · 준비 중'}</button>
           <button type="button" onClick={() => setPaymentProvider('bank_transfer')} className={`cursor-pointer rounded-xl py-2.5 text-xs font-black ${paymentProvider === 'bank_transfer' ? 'bg-white shadow-sm' : 'text-gray-500'}`}>계좌이체</button>
         </div>
+        {!tossPaymentAvailable && <p className="mt-2 text-[11px] font-semibold text-amber-700">카드 결제 설정 전까지 계좌이체로 결제할 수 있습니다.</p>}
         {paymentProvider === 'bank_transfer' && <div className="mt-3 grid gap-2 sm:grid-cols-2"><input value={depositorName} onChange={(event) => setDepositorName(event.target.value)} placeholder="입금자명" className="rounded-xl border border-gray-200 px-3.5 py-3 text-xs font-semibold outline-none focus:border-black" /><input type="tel" inputMode="tel" value={buyerContact} onChange={(event) => setBuyerContact(event.target.value)} placeholder="입금 확인 알림을 받을 휴대폰 번호" className="rounded-xl border border-gray-200 px-3.5 py-3 text-xs font-semibold outline-none focus:border-black" /></div>}
       </section>}
 

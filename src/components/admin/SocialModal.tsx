@@ -4,6 +4,7 @@ import { availableIcons, getLinkIcon } from '../../lib/icons';
 import type { SocialLink } from '../../store/useStore';
 import clsx from 'clsx';
 import { useStore } from '../../store/useStore';
+import { ColorPickerPopover } from './ColorPickerPopover';
 
 interface SocialModalProps {
   isOpen: boolean;
@@ -25,14 +26,20 @@ export const SocialModal: React.FC<SocialModalProps> = ({
   const [selectedPlatform, setSelectedPlatform] = useState<string>('instagram');
   const [url, setUrl] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [backgroundColor, setBackgroundColor] = useState<string>('');
+  const [backgroundOpacity, setBackgroundOpacity] = useState<number>(100);
 
   useEffect(() => {
     if (editingLink) {
       setSelectedPlatform(editingLink.platform || 'instagram');
       setUrl(editingLink.url || '');
+      setBackgroundColor(editingLink.backgroundColor || '');
+      setBackgroundOpacity(editingLink.backgroundOpacity ?? 100);
     } else {
       setSelectedPlatform('instagram');
       setUrl('');
+      setBackgroundColor('');
+      setBackgroundOpacity(100);
     }
   }, [editingLink, isOpen]);
 
@@ -46,6 +53,11 @@ export const SocialModal: React.FC<SocialModalProps> = ({
       id: editingLink ? editingLink.id : Date.now().toString(),
       platform: selectedPlatform,
       url: url.trim(),
+      // Always sent, never omitted: editing an existing link merges this patch
+      // over the stored one, so leaving the key out on "배경 없애기" would keep
+      // the old fill instead of clearing it. Empty string means "no fill".
+      backgroundColor,
+      backgroundOpacity,
     });
     onClose();
   };
@@ -158,6 +170,35 @@ export const SocialModal: React.FC<SocialModalProps> = ({
                 required
               />
             </div>
+          </div>
+
+          {/* Optional circle fill. Icons stay transparent until one is chosen. */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-bold uppercase tracking-wider text-gray-700">{tr('아이콘 배경색', 'Icon background')}</label>
+              {backgroundColor && (
+                <button type="button" onClick={() => setBackgroundColor('')} className="cursor-pointer text-[11px] font-black text-gray-400 transition hover:text-gray-700">
+                  {tr('배경 없애기', 'Clear')}
+                </button>
+              )}
+            </div>
+            {backgroundColor ? (
+              <ColorPickerPopover
+                label={tr('아이콘 배경색', 'Icon background')}
+                value={backgroundColor}
+                opacity={backgroundOpacity}
+                onChange={setBackgroundColor}
+                onOpacityChange={setBackgroundOpacity}
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => { setBackgroundColor('#F3F4F6'); setBackgroundOpacity(100); }}
+                className="w-full cursor-pointer rounded-2xl border border-dashed border-gray-300 bg-gray-50 px-4 py-3 text-xs font-bold text-gray-500 transition hover:border-gray-400 hover:text-gray-800"
+              >
+                {tr('배경 없음 · 눌러서 색 추가', 'No background · tap to add')}
+              </button>
+            )}
           </div>
 
           {/* 3. Footer Action Buttons */}

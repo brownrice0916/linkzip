@@ -16,7 +16,6 @@ import { KakaoAlimtalkWizardModal } from './KakaoAlimtalkWizardModal';
 import { InstagramDmRuleCreateWizardModal } from './InstagramDmRuleCreateWizardModal';
 import { ConfirmActionButton } from '../ui/ConfirmActionButton';
 import clsx from 'clsx';
-import { useNavigate } from 'react-router-dom';
 import { entitlementsForPlan } from '../../domain/membershipPlans';
 import {
   disconnectInstagramConnection,
@@ -42,10 +41,10 @@ const INSTAGRAM_DM_AUTOMATION_PAUSED =
 // for the length of the review. This only affects what the dashboard renders --
 // the callable functions were never gated on the flag.
 const INSTAGRAM_DM_AUTOMATION_REVIEWERS = ['brownrice0916@naver.com'];
+const KAKAO_ALIMTALK_AVAILABLE = false;
 
 export const MarketingEditor: React.FC = () => {
   const state = useStore();
-  const navigate = useNavigate();
   const planEntitlements = entitlementsForPlan(state.membershipPlan);
   const { 
     instagramAccount, 
@@ -60,8 +59,7 @@ export const MarketingEditor: React.FC = () => {
   const [isInstagramRuleWizardOpen, setIsInstagramRuleWizardOpen] = useState(false);
   const [editingInstagramRule, setEditingInstagramRule] = useState<DMAutomationRule | null>(null);
   const [showAdvancedKakaoInput, setShowAdvancedKakaoInput] = useState(false);
-  const [testKakaoSent, setTestKakaoSent] = useState(false);
-  const [isSyncingTemplates, setIsSyncingTemplates] = useState(false);
+  const testKakaoSent = false;
   const [isInstagramLoading, setIsInstagramLoading] = useState(true);
   const [instagramError, setInstagramError] = useState('');
   // Shown so the owner can tell at a glance which account is linked -- and so the
@@ -237,13 +235,6 @@ export const MarketingEditor: React.FC = () => {
     { code: 'TP_LINKZIP_ORDER_03', name: '🛍️ [결제/다운로드] 디지털 파일 전송 알림톡', msg: '[LinkZip] 주문하신 상품의 다운로드 링크를 확인해주세요.' },
     { code: 'TP_LINKZIP_PROMO_04', name: '📢 [이벤트] 신규 프로모션 & 쿠폰 발송 알림톡', msg: '[LinkZip] 고객님을 위한 특별 쿠폰이 도착했습니다! 프로필 링크를 확인하세요.' }
   ]);
-
-  const handleSyncTemplates = async () => {
-    setIsSyncingTemplates(true);
-    await new Promise((res) => setTimeout(res, 800));
-    setIsSyncingTemplates(false);
-    alert('🔄 솔라피 & 카카오톡 서버에서 등록/승인된 템플릿 목록 4개를 성공적으로 자동 동기화했습니다!');
-  };
 
   const isKakaoConnected = alimtalkSettings?.isEnabled && (alimtalkSettings?.senderPhone || alimtalkSettings?.apiKey);
   const showInstagramAvatar = Boolean(
@@ -493,6 +484,7 @@ export const MarketingEditor: React.FC = () => {
         className="relative overflow-hidden bg-white p-6 sm:p-8 rounded-3xl border border-gray-200 shadow-2xs space-y-6"
         aria-disabled="true"
       >
+        {KAKAO_ALIMTALK_AVAILABLE && <div className="contents">
         <div className="flex items-center justify-between border-b border-gray-100 pb-4 flex-wrap gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-2xl bg-amber-400 text-black flex items-center justify-center font-black shadow-xs">
@@ -557,12 +549,11 @@ export const MarketingEditor: React.FC = () => {
                   <span className="text-[11px] text-amber-950 font-extrabold">SOLAPI 알림톡 템플릿 목록</span>
                   <button
                     type="button"
-                    onClick={handleSyncTemplates}
-                    disabled={isSyncingTemplates}
-                    className="text-[10px] font-black text-black bg-amber-400 hover:bg-amber-500 px-2 py-0.5 rounded-lg transition cursor-pointer flex items-center gap-1 shadow-2xs"
+                    disabled
+                    className="flex cursor-not-allowed items-center gap-1 rounded-lg bg-gray-200 px-2 py-0.5 text-[10px] font-black text-gray-500"
                   >
-                    <RotateCcw className={clsx("w-3 h-3 text-black", isSyncingTemplates && "animate-spin")} />
-                    <span>{isSyncingTemplates ? "동기화 중..." : "템플릿 1클릭 가져오기"}</span>
+                    <RotateCcw className="h-3 w-3" />
+                    <span>템플릿 연동 준비 중</span>
                   </button>
                 </div>
 
@@ -603,14 +594,11 @@ export const MarketingEditor: React.FC = () => {
               <div className="flex items-center justify-between pt-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    setTestKakaoSent(true);
-                    setTimeout(() => setTestKakaoSent(false), 5000);
-                  }}
-                  className="px-3.5 py-1.5 bg-amber-400 hover:bg-amber-500 text-black text-xs font-extrabold rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-2xs hover:scale-105"
+                  disabled
+                  className="flex cursor-not-allowed items-center gap-1.5 rounded-xl bg-gray-200 px-3.5 py-1.5 text-xs font-extrabold text-gray-500"
                 >
                   <Send className="w-3.5 h-3.5 fill-black" />
-                  <span>📱 알림톡 발송 테스트하기</span>
+                  <span>알림톡 발송 테스트 준비 중</span>
                 </button>
 
                 <button
@@ -728,8 +716,9 @@ export const MarketingEditor: React.FC = () => {
             </div>
           </div>
         )}
+        </div>}
 
-        <div className="absolute inset-0 z-40 flex cursor-not-allowed items-center justify-center rounded-3xl bg-[#f4f1e8]/94 p-5 backdrop-blur-[2px]">
+        <div className="flex min-h-[260px] items-center justify-center rounded-[26px] bg-[#f4f1e8] p-5">
           <div className="w-full max-w-md rounded-[26px] border-2 border-[#171714] bg-[#fffdf8] px-7 py-8 text-center shadow-[6px_6px_0_#171714]">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border-2 border-[#171714] bg-[#ffcf4a] shadow-[3px_3px_0_#ff5f35]">
               <Bell className="h-6 w-6" />
@@ -743,7 +732,7 @@ export const MarketingEditor: React.FC = () => {
 
       {/* Kakao Alimtalk 1-Click Auto Connection Wizard Modal Mount */}
       <KakaoAlimtalkWizardModal
-        isOpen={isKakaoWizardOpen}
+        isOpen={KAKAO_ALIMTALK_AVAILABLE && isKakaoWizardOpen}
         onClose={() => setIsKakaoWizardOpen(false)}
       />
       <InstagramDmRuleCreateWizardModal

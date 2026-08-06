@@ -48,7 +48,10 @@ const LinkSetup = () => {
             <div className="grid gap-4 sm:grid-cols-2">
               {socialLinks.map((link) => (
                 <div key={link.platform} className="space-y-1">
-                  <label className="block text-sm font-medium text-gray-700 capitalize">
+                  <label
+                    htmlFor={`social-${link.platform}`}
+                    className="block text-sm font-medium text-gray-700 capitalize"
+                  >
                     {link.platform} Username
                   </label>
                   <div className="relative rounded-md shadow-sm">
@@ -56,6 +59,7 @@ const LinkSetup = () => {
                       <span className="text-gray-500 sm:text-sm">@</span>
                     </div>
                     <input
+                      id={`social-${link.platform}`}
                       type="text"
                       value={link.id}
                       onChange={(e) => handleSocialChange(link.platform, e.target.value)}
@@ -77,6 +81,7 @@ const LinkSetup = () => {
               Custom Links
             </h2>
             <button
+              type="button"
               onClick={handleAddCustomLink}
               className="inline-flex items-center px-3 py-1.5 border border-transparent text-sm font-medium rounded-md text-indigo-700 bg-indigo-100 hover:bg-indigo-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-colors"
             >
@@ -86,16 +91,25 @@ const LinkSetup = () => {
 
           <div className="space-y-4">
             {customLinks.length === 0 ? (
-              <div className="text-center py-8 bg-gray-50 rounded-lg border-2 border-dashed border-gray-200">
-                <p className="text-gray-500 text-sm">No custom links added yet.</p>
+              <div
+                role="status"
+                className="text-center py-8 bg-gray-50 rounded-lg border-2 border-dashed border-gray-200"
+              >
+                <p className="text-gray-500 text-sm">아직 등록된 링크가 없습니다.</p>
               </div>
             ) : (
               customLinks.map((link) => (
                 <div key={link.id} className="flex gap-4 items-start bg-gray-50 p-4 rounded-lg border border-gray-200 relative group">
                   <div className="flex-1 space-y-4">
                     <div>
-                      <label className="block text-xs font-medium text-gray-500 mb-1">Title</label>
+                      <label
+                        htmlFor={`custom-link-title-${link.id}`}
+                        className="block text-xs font-medium text-gray-500 mb-1"
+                      >
+                        Title
+                      </label>
                       <input
+                        id={`custom-link-title-${link.id}`}
                         type="text"
                         value={link.title}
                         onChange={(e) => updateCustomLink(link.id, { title: e.target.value })}
@@ -104,8 +118,14 @@ const LinkSetup = () => {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-gray-500 mb-1">URL</label>
+                      <label
+                        htmlFor={`custom-link-url-${link.id}`}
+                        className="block text-xs font-medium text-gray-500 mb-1"
+                      >
+                        URL
+                      </label>
                       <input
+                        id={`custom-link-url-${link.id}`}
                         type="url"
                         value={link.url}
                         onChange={(e) => updateCustomLink(link.id, { url: e.target.value })}
@@ -115,11 +135,12 @@ const LinkSetup = () => {
                     </div>
                   </div>
                   <button
+                    type="button"
                     onClick={() => removeCustomLink(link.id)}
                     className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors"
-                    title="Remove Link"
+                    aria-label={`${link.title || 'Untitled link'} 삭제`}
                   >
-                    <Trash2 className="w-5 h-5" />
+                    <Trash2 className="w-5 h-5" aria-hidden="true" />
                   </button>
                 </div>
               ))
@@ -129,12 +150,14 @@ const LinkSetup = () => {
 
         <div className="flex justify-between pt-8 border-t border-gray-100">
           <button
+            type="button"
             onClick={handleBack}
             className="px-6 py-3 border border-gray-300 text-base font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 transition-colors"
           >
             Back
           </button>
           <button
+            type="button"
             onClick={handleNext}
             className="px-6 py-3 border border-transparent text-base font-medium rounded-md shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 transition-colors"
           >

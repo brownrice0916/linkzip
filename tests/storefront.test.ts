@@ -59,12 +59,25 @@ test('standalone shop keeps the selected digital product type', () => {
     storefront: {
       enabled: true,
       sellerType: 'individual_creator',
-      products: [{ id: 'pdf', name: 'PDF', price: 1000, productType: 'digital_file' }],
+      products: [{
+        id: 'pdf',
+        name: 'PDF',
+        price: 1000,
+        discountPrice: 800,
+        fileName: 'guide.pdf',
+        filePath: 'digital-products/creator/guide.pdf',
+        orderNote: '구매 후 다운로드하세요.',
+        productType: 'digital_file',
+      }],
     },
   };
 
   const [item] = getProfileStorefrontProducts(profile, []);
   assert.equal(item?.salesType, 'digital_file');
+  assert.equal(item?.product.filePath, 'digital-products/creator/guide.pdf');
+  assert.equal(item?.product.fileName, 'guide.pdf');
+  assert.equal(item?.product.discountPrice, 800);
+  assert.equal(item?.product.orderNote, '구매 후 다운로드하세요.');
 });
 
 test('profile sales blocks stay separate when no standalone shop exists', () => {

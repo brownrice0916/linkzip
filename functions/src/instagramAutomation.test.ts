@@ -88,6 +88,30 @@ test("extracts message and comment webhook events", () => {
   assert.equal(events[1].commentId, "comment-id");
 });
 
+test("extracts the current Instagram Login messages change format", () => {
+  const events = extractInstagramInboundEvents({
+    entry: [{
+      id: "business-id",
+      changes: [{
+        field: "messages",
+        value: {
+          sender: {id: "sender-id"},
+          recipient: {id: "business-id"},
+          message: {mid: "message-id", text: "싸리"},
+        },
+      }],
+    }],
+  });
+
+  assert.deepEqual(events, [{
+    kind: "message",
+    sourceId: "message-id",
+    senderId: "sender-id",
+    recipientId: "business-id",
+    text: "싸리",
+  }]);
+});
+
 test("encrypts and decrypts an access token", () => {
   const key = randomBytes(32).toString("base64");
   const encrypted = encryptSecret("secret-access-token", key);

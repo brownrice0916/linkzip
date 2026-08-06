@@ -1,5 +1,10 @@
 import { initializeApp } from 'firebase/app';
 import {
+  initializeAppCheck,
+  ReCaptchaEnterpriseProvider,
+  type AppCheck,
+} from 'firebase/app-check';
+import {
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
@@ -25,6 +30,17 @@ const firebaseConfig = {
 
 // Initialize Firebase
 export const app = initializeApp(firebaseConfig);
+const appCheckSiteKey = import.meta.env.VITE_FIREBASE_APP_CHECK_SITE_KEY?.trim();
+
+// App Check is opt-in until the matching reCAPTCHA Enterprise key is
+// registered in Firebase. This lets preview/local builds keep working while
+// production can enable token minting without another code change.
+export const appCheck: AppCheck | null = appCheckSiteKey && typeof window !== 'undefined'
+  ? initializeAppCheck(app, {
+      provider: new ReCaptchaEnterpriseProvider(appCheckSiteKey),
+      isTokenAutoRefreshEnabled: true,
+    })
+  : null;
 export const auth = getAuth(app);
 export const db = initializeFirestore(app, { ignoreUndefinedProperties: true });
 export const storage = getStorage(app);

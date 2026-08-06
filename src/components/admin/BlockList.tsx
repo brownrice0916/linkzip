@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react';
+import { useEffect, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from 'react';
 import { DndContext, KeyboardSensor, MouseSensor, TouchSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -17,6 +17,7 @@ interface BlockListProps {
   renderSales: (link: CustomLink) => ReactNode;
   renderAffiliateProduct: (link: CustomLink) => ReactNode;
   renderMap: (link: CustomLink) => ReactNode;
+  renderSearch: (link: CustomLink) => ReactNode;
   onReorder?: (links: CustomLink[]) => void;
   onBlockSelect?: (id: string) => void;
 }
@@ -39,16 +40,9 @@ function SortableBlock({ id, children, onSelect }: { id: string; children: React
     listeners?.onTouchStart?.(event);
   };
 
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const target = event.target as Element;
-    if (target !== event.currentTarget && !target.closest('[data-drag-handle], .cursor-grab')) return;
-    listeners?.onKeyDown?.(event);
-  };
-
   return (
     <div
       ref={setNodeRef}
-      {...attributes}
       data-sortable-block
       data-dragging={isDragging ? 'true' : 'false'}
       onClickCapture={(event) => {
@@ -58,7 +52,6 @@ function SortableBlock({ id, children, onSelect }: { id: string; children: React
       }}
       onMouseDown={handleMouseDown}
       onTouchStart={handleTouchStart}
-      onKeyDown={handleKeyDown}
       style={{
         transform: CSS.Transform.toString(fixedSizeTransform),
         transition,
@@ -73,6 +66,13 @@ function SortableBlock({ id, children, onSelect }: { id: string; children: React
       }}
       className={isDragging ? 'cursor-grabbing' : 'transition-[filter,opacity,transform] duration-200'}
     >
+      <button
+        type="button"
+        {...attributes}
+        {...listeners}
+        aria-label="블록 순서 변경"
+        className="sr-only"
+      />
       {children}
     </div>
   );
@@ -113,6 +113,7 @@ export function BlockList({ links, onReorder, onBlockSelect, ...renderers }: Blo
       case 'sales': return renderers.renderSales(block);
       case 'affiliate_product': return renderers.renderAffiliateProduct(block);
       case 'map': return renderers.renderMap(block);
+      case 'search': return renderers.renderSearch(block);
       default: return renderers.renderLink(block);
     }
   };

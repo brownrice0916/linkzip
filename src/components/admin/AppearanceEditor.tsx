@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useStore } from '../../store/useStore';
 import { entitlementsForPlan, isAdvancedTheme } from '../../domain/membershipPlans';
@@ -17,15 +17,19 @@ import {
   Image as ImageIcon,
   Zap,
   LoaderCircle,
-  Trash2,
-  UploadCloud
+  UserRound,
+  Grid3X3,
+  Video
 } from 'lucide-react';
 import clsx from 'clsx';
 import { ColorPickerPopover } from './ColorPickerPopover';
 import { getThemeDesignPreset, getThemeWallpaperStyle } from '../../domain/themePresets';
 import { designFonts as fonts, isPremiumDesignFont } from '../../domain/designFonts';
+import { ensureDesignFontsLoaded } from '../../services/fontLoader';
 import { GiphyPicker } from './GiphyPicker';
-import { uploadPublicImage } from '../../services/storageService';
+import { MAX_BACKGROUND_VIDEO_BYTES, uploadPublicBackgroundVideo, uploadPublicImage } from '../../services/storageService';
+import ProfileEditor from './ProfileEditor';
+import { getBackgroundPatternStyle } from '../../domain/backgroundPatterns';
 
 const themes = [
   { id: 'minimalist', nameKo: '미니멀', nameEn: 'Minimalist', classes: 'bg-[#FAF9F6] border-gray-200 text-gray-900' },
@@ -45,18 +49,35 @@ const themes = [
 ];
 
 const DEFAULT_STICKER_SIZE = 18;
+const DEFAULT_STICKER_X = 50;
+const DEFAULT_STICKER_Y = 16;
+const SAMPLE_BACKGROUND_IMAGE_URL = '/samples/linkzip-background-demo.svg';
+const SAMPLE_BACKGROUND_VIDEO_URL = '/samples/linkzip-background-demo.mp4';
+
+const backgroundGradients = [
+  { id: 'sunset', label: '선셋', value: 'linear-gradient(145deg, #ffd7a8 0%, #ff9bb3 48%, #9c8cff 100%)' },
+  { id: 'ocean', label: '오션', value: 'linear-gradient(145deg, #b8f3ff 0%, #68bde7 48%, #4169c1 100%)' },
+  { id: 'lavender', label: '라벤더', value: 'linear-gradient(145deg, #f3dcff 0%, #c9b6ff 52%, #9d86ef 100%)' },
+  { id: 'mint', label: '민트', value: 'linear-gradient(145deg, #d5fff0 0%, #83e5c4 52%, #58b6ae 100%)' },
+  { id: 'midnight', label: '미드나잇', value: 'linear-gradient(145deg, #182136 0%, #29375f 50%, #684271 100%)' },
+] as const;
+
+const backgroundPatterns = [
+  { id: 'dots', label: '도트' },
+  { id: 'grid', label: '그리드' },
+  { id: 'waves', label: '웨이브' },
+  { id: 'checker', label: '체크' },
+  { id: 'sprinkles', label: '스프링클' },
+] as const;
 
 const stickers = [
-  { id: '', label: 'None', emoji: '🚫' },
-  { id: 'cat', label: 'Kitty', emoji: '🐱' },
-  { id: 'flower', label: 'Blossom', emoji: '🌸' },
-  { id: 'bolt', label: 'Lightning', emoji: '⚡' },
-  { id: 'heart', label: 'Sparkle Heart', emoji: '💖' },
-  { id: 'sparkles', label: 'Magic', emoji: '✨' },
-  { id: 'crown', label: 'Crown', emoji: '👑' },
-  { id: 'fire', label: 'Fire', emoji: '🔥' },
-  { id: 'rocket', label: 'Rocket', emoji: '🚀' },
-  { id: 'avocado', label: 'Avocado', emoji: '🥑' },
+  { id: '', label: 'None', emoji: '' },
+  { id: 'pop-star', label: 'Pop Star', emoji: '/stickers/pop-star.png' },
+  { id: 'lavender-bow', label: 'Lavender Bow', emoji: '/stickers/lavender-bow.png' },
+  { id: 'glossy-cherries', label: 'Glossy Cherries', emoji: '/stickers/glossy-cherries.png' },
+  { id: 'dream-butterfly', label: 'Dream Butterfly', emoji: '/stickers/dream-butterfly.png' },
+  { id: 'happy-flower', label: 'Happy Flower', emoji: '/stickers/happy-flower.png' },
+  { id: 'star-smiley', label: 'Star Smiley', emoji: '/stickers/star-smiley.png' },
   { id: 'chrome-heart', label: 'Chrome Heart', emoji: '/stickers/chrome-heart-flame.png' },
 ];
 
@@ -82,8 +103,16 @@ const AppearanceEditor = () => {
     pageTextColor,
     pageTextOpacity,
     backgroundOpacity,
+    backgroundStyle,
+    backgroundGradient,
+    backgroundPattern,
+    backgroundPatternColor,
     backgroundImageUrl,
     backgroundImageFit,
+    backgroundVideoUrl,
+    backgroundVideoBlur,
+    textScale,
+    textScalePercent,
     sticker,
     stickers: placedStickers,
     language,
@@ -94,17 +123,22 @@ const AppearanceEditor = () => {
   const maxPageStickers = entitlements.maxPageStickers;
   const maxAnimatedStickers = entitlements.maxAnimatedStickers;
   const tr = (ko: string, en: string) => language === 'ko' ? ko : en;
+  const currentTextScalePercent = textScalePercent ?? ({ sm: 90, md: 100, lg: 115 }[textScale || 'md']);
   const stickerLabel = (id: string, fallback: string) => language === 'ko' ? ({
-    '': '없음', cat: '고양이', flower: '꽃', bolt: '번개', heart: '반짝이는 하트',
-    sparkles: '반짝임', crown: '왕관', fire: '불꽃', rocket: '로켓', avocado: '아보카도', 'chrome-heart': '크롬 하트'
+    '': '없음', 'pop-star': '팝 스타', 'lavender-bow': '라벤더 리본',
+    'glossy-cherries': '글로시 체리', 'dream-butterfly': '드림 나비',
+    'happy-flower': '해피 플라워', 'star-smiley': '스타 스마일', 'chrome-heart': '크롬 하트'
   }[id] || fallback) : fallback;
   const buttonStyleLabel = buttonStyle === 'glass' ? tr('글래스', 'Glass') : buttonStyle === 'outline' ? tr('테두리', 'Outline') : tr('단색', 'Solid');
   const selectedPreset = getThemeDesignPreset(templateValue);
+  const selectedPatternColor = backgroundPatternColor || (templateType === 'color' ? templateValue : selectedPreset.backgroundColor);
   const selectedThemeName = themes.find((theme) => theme.id === templateValue);
 
-  const [currentView, setCurrentView] = useState<'main' | 'theme' | 'buttons' | 'colors' | 'stickers'>('main');
+  const [currentView, setCurrentView] = useState<'main' | 'profile' | 'theme' | 'buttons' | 'colors' | 'typography' | 'stickers'>('main');
   const [activeFontModal, setActiveFontModal] = useState<'page' | 'title' | null>(null);
-  const [uploadingBackground, setUploadingBackground] = useState(false);
+  const [uploadingBackground, setUploadingBackground] = useState<'image' | 'video' | null>(null);
+  const backgroundImageInputRef = useRef<HTMLInputElement | null>(null);
+  const backgroundVideoInputRef = useRef<HTMLInputElement | null>(null);
   const activeStickers = Array.isArray(placedStickers)
     ? placedStickers
     : sticker
@@ -127,7 +161,6 @@ const AppearanceEditor = () => {
         : tr(`현재 플랜에서는 움직이는 스티커를 최대 ${maxAnimatedStickers}개까지 붙일 수 있어요.`, `Your current plan allows up to ${maxAnimatedStickers} animated stickers.`));
       return;
     }
-    const offset = activeStickers.length % 5;
     const id = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `sticker-${Date.now()}`;
     setDesignSettings({
       sticker: '',
@@ -136,8 +169,8 @@ const AppearanceEditor = () => {
         {
           id,
           value,
-          x: 50 + (offset - 2) * 8,
-          y: 24 + offset * 7,
+          x: DEFAULT_STICKER_X,
+          y: DEFAULT_STICKER_Y,
           size: DEFAULT_STICKER_SIZE,
           animated,
         },
@@ -155,6 +188,10 @@ const AppearanceEditor = () => {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
+    if (!entitlements.canUseAdvancedDesign) {
+      alert(tr('배경 이미지 업로드는 스탠다드 플랜부터 사용할 수 있습니다.', 'Background image uploads require Standard.'));
+      return;
+    }
     if (!user?.uid) {
       alert(tr('로그인 후 배경 이미지를 업로드해 주세요.', 'Sign in to upload a background image.'));
       return;
@@ -167,21 +204,59 @@ const AppearanceEditor = () => {
       alert(tr('배경 이미지는 5MB 이하만 업로드할 수 있습니다.', 'Background images must be 5MB or smaller.'));
       return;
     }
-    setUploadingBackground(true);
+    setUploadingBackground('image');
     try {
-      const url = await uploadPublicImage(`profiles/${user.uid}/backgrounds/${activeProfileId || 'primary'}`, file);
-      setDesignSettings({ backgroundImageUrl: url, backgroundImageFit: 'cover' });
+      const url = await uploadPublicImage(`profile-backgrounds/${user.uid}/images/${activeProfileId || 'primary'}`, file);
+      setDesignSettings({ backgroundStyle: 'image', backgroundImageUrl: url, backgroundImageFit: 'cover' });
     } catch (error) {
       console.error('Background image upload failed', error);
-      alert(tr('배경 이미지 업로드에 실패했습니다.', 'Failed to upload the background image.'));
+      const isUnauthorized = typeof error === 'object' && error !== null && 'code' in error && error.code === 'storage/unauthorized';
+      alert(isUnauthorized
+        ? tr('이미지 업로드 권한을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'Image upload permission could not be verified. Please try again shortly.')
+        : tr('배경 이미지 업로드에 실패했습니다.', 'Failed to upload the background image.'));
     } finally {
-      setUploadingBackground(false);
+      setUploadingBackground(null);
+    }
+  };
+
+  const handleBackgroundVideoUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!entitlements.canUseAdvancedDesign) {
+      alert(tr('배경 영상 업로드는 스탠다드 플랜부터 사용할 수 있습니다.', 'Background video uploads require Standard.'));
+      return;
+    }
+    if (!user?.uid) {
+      alert(tr('로그인 후 배경 영상을 업로드해 주세요.', 'Sign in to upload a background video.'));
+      return;
+    }
+    if (!['video/mp4', 'video/webm'].includes(file.type)) {
+      alert(tr('MP4 또는 WebM 영상만 업로드할 수 있습니다.', 'Only MP4 or WebM videos are supported.'));
+      return;
+    }
+    if (file.size > MAX_BACKGROUND_VIDEO_BYTES) {
+      alert(tr('배경 영상은 15MB 이하만 업로드할 수 있습니다.', 'Background videos must be 15MB or smaller.'));
+      return;
+    }
+    setUploadingBackground('video');
+    try {
+      const url = await uploadPublicBackgroundVideo(user.uid, file);
+      setDesignSettings({ backgroundStyle: 'video', backgroundVideoUrl: url });
+    } catch (error) {
+      console.error('Background video upload failed', error);
+      const isUnauthorized = typeof error === 'object' && error !== null && 'code' in error && error.code === 'storage/unauthorized';
+      alert(isUnauthorized
+        ? tr('영상 업로드 권한을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'Video upload permission could not be verified. Please try again shortly.')
+        : error instanceof Error ? error.message : tr('배경 영상 업로드에 실패했습니다.', 'Failed to upload the background video.'));
+    } finally {
+      setUploadingBackground(null);
     }
   };
 
   useEffect(() => {
     const handleExternalView = (event: Event) => {
-      const view = (event as CustomEvent<'theme' | 'buttons' | 'colors' | 'stickers'>).detail;
+      const view = (event as CustomEvent<'profile' | 'theme' | 'buttons' | 'colors' | 'typography' | 'stickers'>).detail;
       if (view) setCurrentView(view);
     };
     window.addEventListener('linkzip:appearance-view', handleExternalView);
@@ -192,6 +267,14 @@ const AppearanceEditor = () => {
     window.dispatchEvent(new CustomEvent('linkzip:appearance-view-changed', { detail: currentView }));
   }, [currentView]);
 
+  // The picker previews every option in its own typeface, so the whole list has
+  // to be loaded once the sheet opens -- otherwise the labels silently fall back
+  // to the page default and every option looks identical.
+  useEffect(() => {
+    if (!activeFontModal) return;
+    ensureDesignFontsLoaded(fonts.map((f) => f.font));
+  }, [activeFontModal]);
+
   const handleShuffleTheme = () => {
     const availableThemes = entitlements.canUseAdvancedDesign ? themes : themes.slice(0, 4);
     const randomIndex = Math.floor(Math.random() * availableThemes.length);
@@ -200,9 +283,24 @@ const AppearanceEditor = () => {
   };
 
   // Render Sub-Views
+  if (currentView === 'profile') {
+    return (
+      <div className="appearance-editor appearance-subview appearance-editor-profile animate-fade-in pb-20 font-sans">
+        <button
+          type="button"
+          onClick={() => setCurrentView('main')}
+          className="mb-5 flex items-center gap-2 text-lg font-bold text-gray-900 transition hover:text-indigo-600"
+        >
+          <ArrowLeft className="h-5 w-5" /> {tr('프로필', 'Profile')}
+        </button>
+        <ProfileEditor />
+      </div>
+    );
+  }
+
   if (currentView === 'theme') {
     return (
-      <div className="appearance-editor appearance-editor-theme space-y-6 animate-fade-in pb-20 font-sans">
+      <div className="appearance-editor appearance-subview appearance-editor-theme space-y-6 animate-fade-in pb-20 font-sans">
         {/* Sub-Header */}
         <div className="flex items-center justify-between">
           <button 
@@ -272,7 +370,7 @@ const AppearanceEditor = () => {
 
   if (currentView === 'buttons') {
     return (
-      <div className="appearance-editor appearance-editor-buttons space-y-6 animate-fade-in pb-20 font-sans">
+      <div className="appearance-editor appearance-subview appearance-editor-buttons space-y-6 animate-fade-in pb-20 font-sans">
         <button 
           onClick={() => setCurrentView('main')}
           className="flex items-center gap-3 text-xl font-bold text-gray-900 hover:text-indigo-600 transition"
@@ -306,7 +404,10 @@ const AppearanceEditor = () => {
 
               {/* Glass */}
               <button
-                onClick={() => setDesignSettings({ buttonStyle: 'glass' })}
+                onClick={() => setDesignSettings({
+                  buttonStyle: 'glass',
+                  buttonBorderWidth: 0,
+                })}
                 className={clsx(
                   "flex flex-col items-center justify-center p-3 rounded-2xl border-2 transition-all gap-2 bg-white",
                   buttonStyle === 'glass' ? "border-black ring-1 ring-black" : "border-gray-200 hover:border-gray-300"
@@ -440,17 +541,18 @@ const AppearanceEditor = () => {
     );
   }
 
-  if (currentView === 'colors') {
+  if (currentView === 'colors' || currentView === 'typography') {
     return (
-      <div className="appearance-editor appearance-editor-colors space-y-6 animate-fade-in pb-20 font-sans">
+      <div className={clsx("appearance-editor appearance-subview space-y-6 animate-fade-in pb-20 font-sans", currentView === 'colors' ? 'appearance-editor-colors' : 'appearance-editor-typography')}>
         <button 
           onClick={() => setCurrentView('main')}
           className="flex items-center gap-2 text-lg font-bold text-gray-900 hover:text-indigo-600 transition"
         >
-          <ArrowLeft className="w-5 h-5" /> {tr('색상 및 글자', 'Colors & Text')}
+          <ArrowLeft className="w-5 h-5" /> {currentView === 'colors' ? tr('배경', 'Background') : tr('글꼴', 'Typography')}
         </button>
 
         <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 space-y-6">
+          {currentView === 'typography' && <>
           {/* Page font Modal Trigger */}
           <div className="flex items-center justify-between py-1">
             <span className="text-sm font-bold text-gray-900">{tr('페이지 글꼴', 'Page font')}</span>
@@ -478,6 +580,67 @@ const AppearanceEditor = () => {
                 {titleFontFamily || 'Auto'}
               </span>
             </button>
+          </div>
+
+          {/* Page text size */}
+          <div className="py-1">
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div>
+                <span className="block text-sm font-bold text-gray-900">{tr('글자 크기', 'Text size')}</span>
+                <span className="text-xs text-gray-400">{tr('페이지 본문 글자 크기를 세밀하게 조절합니다', 'Fine-tune the page copy size')}</span>
+              </div>
+              <output className="min-w-14 rounded-xl bg-[#F7F7F5] px-3 py-1.5 text-center text-sm font-black text-gray-900">
+                {currentTextScalePercent}%
+              </output>
+            </div>
+            <div className="mb-2 grid grid-cols-3 gap-2 rounded-2xl bg-[#F7F7F5] p-1">
+              {([
+                { value: 'sm', percent: 90, ko: '작게', en: 'Small' },
+                { value: 'md', percent: 100, ko: '중간', en: 'Medium' },
+                { value: 'lg', percent: 115, ko: '크게', en: 'Large' },
+              ] as const).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  onClick={() => setDesignSettings({ textScale: option.value, textScalePercent: option.percent })}
+                  aria-pressed={currentTextScalePercent === option.percent}
+                  className={clsx(
+                    'cursor-pointer rounded-xl py-2.5 text-sm font-bold transition-all',
+                    currentTextScalePercent === option.percent
+                      ? 'bg-white text-gray-900 shadow-xs ring-1 ring-gray-300'
+                      : 'text-gray-500 hover:bg-white/70',
+                  )}
+                >
+                  {tr(option.ko, option.en)}
+                </button>
+              ))}
+            </div>
+            <div className="rounded-2xl border border-gray-200 bg-[#F7F7F5] px-4 py-4">
+              <input
+                type="range"
+                min="80"
+                max="140"
+                step="1"
+                value={currentTextScalePercent}
+                onInput={(event) => setDesignSettings({ textScalePercent: Number(event.currentTarget.value) })}
+                aria-label={tr('글자 크기', 'Text size')}
+                className="h-2 w-full cursor-pointer accent-black"
+              />
+              <div className="mt-2 flex justify-between text-[11px] font-bold text-gray-400" aria-hidden="true">
+                <span>80%</span>
+                <span>110%</span>
+                <span>140%</span>
+              </div>
+            </div>
+            <div className="mt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDesignSettings({ textScale: 'md', textScalePercent: 100 })}
+                className="cursor-pointer rounded-xl px-3 py-1.5 text-xs font-bold text-gray-500 transition hover:bg-gray-100 hover:text-gray-900"
+              >
+                {tr('기본값으로', 'Reset to default')}
+              </button>
+            </div>
           </div>
 
           {/* Modal Overlay */}
@@ -615,65 +778,80 @@ const AppearanceEditor = () => {
             />
           </div>
 
-          {/* Background Color */}
-          <div className="space-y-2">
-            <span className="text-xs font-bold text-gray-700">{tr('배경 색상', 'Wallpaper background color')}</span>
-            <ColorPickerPopover
-              label={tr('배경 색상', 'Wallpaper background color')}
-              value={templateType === 'color' ? templateValue : selectedPreset.backgroundColor}
-              opacity={backgroundOpacity ?? 100}
-              onChange={(color) => setTemplate('color', color)}
-              onOpacityChange={(opacity) => setDesignSettings({ backgroundOpacity: opacity })}
-              suggested={['#FAF9F6', '#FFFFFF', '#FDEBDB', '#022B49', '#000000', '#C9CBEE']}
-            />
-          </div>
+          </>}
 
-          <hr className="border-gray-100" />
-
+          {currentView === 'colors' && <>
           <div className="space-y-3">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-black text-gray-900">{tr('배경 이미지 직접 업로드', 'Upload a background image')}</span>
-                  {!entitlements.canUseAdvancedDesign && <span className="design-premium-badge" aria-label={tr('유료 기능', 'Premium feature')}><Zap aria-hidden="true" /></span>}
-                </div>
-                <p className="mt-1 text-[11px] font-medium leading-relaxed text-gray-400">{tr('모든 플랜에서 미리볼 수 있고, 저장은 스탠다드부터 가능합니다.', 'Preview on every plan. Saving requires Standard or above.')}</p>
-              </div>
+            <div><h3 className="text-sm font-black text-gray-900">{tr('배경 스타일', 'Background style')}</h3><p className="mt-1 text-[11px] font-medium text-gray-400">{tr('단색, 그라데이션, 벽지, 이미지 또는 영상을 선택하세요.', 'Choose a color, gradient, wallpaper, image, or video.')}</p></div>
+            <div className="grid grid-cols-5 gap-2">
+              {([
+                ['fill', tr('단색', 'Fill'), <Palette key="fill" className="h-5 w-5" />],
+                ['gradient', tr('그라데이션', 'Gradient'), <Layers key="gradient" className="h-5 w-5" />],
+                ['pattern', tr('벽지', 'Wallpaper'), <Grid3X3 key="pattern" className="h-5 w-5" />],
+                ['image', tr('이미지', 'Image'), <ImageIcon key="image" className="h-5 w-5" />],
+                ['video', tr('영상', 'Video'), <Video key="video" className="h-5 w-5" />],
+              ] as const).map(([style, label, icon]) => {
+                const isPaidFeature = style === 'pattern' || style === 'image' || style === 'video';
+                const activeStyle = backgroundStyle || (backgroundVideoUrl ? 'video' : backgroundImageUrl ? 'image' : 'fill');
+                return <button key={style} type="button" onClick={() => {
+                  if (isPaidFeature && !entitlements.canUseAdvancedDesign) {
+                    alert(tr('벽지, 이미지, 영상 배경은 스탠다드 플랜부터 사용할 수 있습니다.', 'Wallpaper, image, and video backgrounds require Standard.'));
+                    return;
+                  }
+                  setDesignSettings({ backgroundStyle: style });
+                }} className={clsx('relative flex min-h-20 cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 p-2 text-[10px] font-black transition', activeStyle === style ? 'border-black bg-gray-50 shadow-sm' : 'border-gray-200 bg-white hover:border-gray-400')}>
+                  {icon}<span>{label}</span>
+                  {isPaidFeature && <span className="design-premium-badge absolute right-1.5 top-1.5" aria-label={tr('스탠다드 기능', 'Standard feature')}><Zap aria-hidden="true" /></span>}
+                </button>;
+              })}
             </div>
-
-            {backgroundImageUrl ? (
-              <div className="overflow-hidden rounded-2xl border-2 border-[#171714] bg-[#f4f1e8]">
-                <div className="relative aspect-[16/9] overflow-hidden">
-                  <img src={backgroundImageUrl} alt={tr('업로드한 배경 미리보기', 'Uploaded background preview')} className={clsx('h-full w-full', backgroundImageFit === 'contain' ? 'object-contain' : backgroundImageFit === 'tile' ? 'object-none' : 'object-cover')} />
-                  <div className="absolute right-3 top-3 flex gap-2">
-                    <label className="flex cursor-pointer items-center gap-1.5 rounded-full border-2 border-[#171714] bg-white px-3 py-2 text-[10px] font-black text-[#171714] shadow-[2px_2px_0_#171714]">
-                      <UploadCloud className="h-3.5 w-3.5" /> {tr('교체', 'Replace')}
-                      <input type="file" accept="image/*" onChange={handleBackgroundImageUpload} disabled={uploadingBackground} className="hidden" />
-                    </label>
-                    <button type="button" onClick={() => setDesignSettings({ backgroundImageUrl: '' })} className="flex cursor-pointer items-center gap-1.5 rounded-full border-2 border-[#171714] bg-[#ff5f35] px-3 py-2 text-[10px] font-black text-[#171714] shadow-[2px_2px_0_#171714]"><Trash2 className="h-3.5 w-3.5" /> {tr('제거', 'Remove')}</button>
-                  </div>
-                </div>
-                <div className="grid grid-cols-3 gap-1 border-t-2 border-[#171714] bg-white p-2">
-                  {([
-                    ['cover', tr('화면 채우기', 'Cover')],
-                    ['contain', tr('전체 보기', 'Contain')],
-                    ['tile', tr('반복', 'Tile')],
-                  ] as const).map(([fit, label]) => (
-                    <button key={fit} type="button" onClick={() => setDesignSettings({ backgroundImageFit: fit })} className={clsx('cursor-pointer rounded-xl px-2 py-2.5 text-[10px] font-black transition', (backgroundImageFit || 'cover') === fit ? 'bg-[#171714] text-white' : 'text-gray-500 hover:bg-[#f4f1e8]')}>{label}</button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <label className={clsx('flex min-h-36 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-5 py-8 text-center transition', uploadingBackground ? 'cursor-wait border-gray-300 bg-gray-50' : 'border-[#171714] bg-[#fffdf8] hover:-translate-y-0.5 hover:bg-[#ffcf4a]/20')}>
-                <span className="flex h-12 w-12 items-center justify-center rounded-2xl border-2 border-[#171714] bg-[#ffcf4a] text-[#171714] shadow-[3px_3px_0_#ff5f35]">
-                  {uploadingBackground ? <LoaderCircle className="h-5 w-5 animate-spin" /> : <ImageIcon className="h-5 w-5" />}
-                </span>
-                <strong className="mt-4 text-xs font-black text-gray-950">{uploadingBackground ? tr('업로드 중...', 'Uploading...') : tr('배경 이미지 선택', 'Choose a background image')}</strong>
-                <span className="mt-1 text-[10px] font-semibold text-gray-400">JPG, PNG, WEBP · {tr('최대 5MB', 'up to 5MB')}</span>
-                <input type="file" accept="image/*" onChange={handleBackgroundImageUpload} disabled={uploadingBackground} className="hidden" />
-              </label>
-            )}
           </div>
+
+          {(backgroundStyle || 'fill') === 'fill' && <div className="space-y-2">
+            <span className="text-xs font-bold text-gray-700">{tr('배경 색상', 'Background color')}</span>
+            <ColorPickerPopover label={tr('배경 색상', 'Background color')} value={templateType === 'color' ? templateValue : selectedPreset.backgroundColor} opacity={backgroundOpacity ?? 100} onChange={(color) => { setTemplate('color', color); setDesignSettings({ backgroundStyle: 'fill' }); }} onOpacityChange={(opacity) => setDesignSettings({ backgroundOpacity: opacity })} suggested={['#FAF9F6', '#FFFFFF', '#FDEBDB', '#022B49', '#000000', '#C9CBEE']} />
+          </div>}
+
+          {backgroundStyle === 'gradient' && <div className="space-y-2"><span className="text-xs font-bold text-gray-700">{tr('그라데이션 선택', 'Choose a gradient')}</span><div className="grid grid-cols-5 gap-2">{backgroundGradients.map((item) => <button key={item.id} type="button" onClick={() => setDesignSettings({ backgroundStyle: 'gradient', backgroundGradient: item.id })} className={clsx('overflow-hidden rounded-2xl border-2 bg-white p-1.5 text-[10px] font-black', (backgroundGradient || 'sunset') === item.id ? 'border-black' : 'border-gray-200')}><span className="mb-1.5 block aspect-square rounded-xl" style={{ backgroundImage: item.value }} /><span>{item.label}</span></button>)}</div></div>}
+
+          {backgroundStyle === 'pattern' && <div className="space-y-5">
+            <div className="space-y-2">
+              <span className="text-xs font-bold text-gray-700">{tr('패턴 색상', 'Pattern color')}</span>
+              <ColorPickerPopover
+                label={tr('패턴 색상', 'Pattern color')}
+                value={selectedPatternColor}
+                opacity={backgroundOpacity ?? 100}
+                onChange={(color) => setDesignSettings({ backgroundStyle: 'pattern', backgroundPatternColor: color })}
+                onOpacityChange={(opacity) => setDesignSettings({ backgroundOpacity: opacity })}
+                suggested={['#912222', '#F472B6', '#0F766E', '#2563EB', '#7C3AED', '#111827']}
+              />
+            </div>
+            <div className="space-y-2">
+              <span className="text-xs font-bold text-gray-700">{tr('벽지 선택', 'Choose a wallpaper')}</span>
+              <div className="grid grid-cols-5 gap-2">{backgroundPatterns.map((item) => <button key={item.id} type="button" onClick={() => setDesignSettings({ backgroundStyle: 'pattern', backgroundPattern: item.id })} className={clsx('overflow-hidden rounded-2xl border-2 bg-white p-1.5 text-[10px] font-black', (backgroundPattern || 'dots') === item.id ? 'border-black' : 'border-gray-200')}><span className="mb-1.5 block aspect-square rounded-xl" style={getBackgroundPatternStyle(item.id, selectedPatternColor)} /><span>{item.label}</span></button>)}</div>
+            </div>
+          </div>}
+
+          {backgroundStyle === 'image' && <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setDesignSettings({ backgroundStyle: 'image', backgroundImageUrl: SAMPLE_BACKGROUND_IMAGE_URL, backgroundImageFit: 'cover' })} className={clsx('overflow-hidden rounded-2xl border-2 bg-white p-1.5 text-[10px] font-black', backgroundImageUrl === SAMPLE_BACKGROUND_IMAGE_URL ? 'border-black' : 'border-gray-200')}><img src={SAMPLE_BACKGROUND_IMAGE_URL} alt="" className="aspect-video w-full rounded-xl object-cover" /><span className="mt-2 block">{tr('기본 샘플', 'Sample')}</span></button>
+              <button type="button" onClick={() => backgroundImageInputRef.current?.click()} className="flex min-h-24 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-gray-300 bg-gray-50 text-[10px] font-black hover:border-black"><ImageIcon className="h-5 w-5" /><span>{tr('내 이미지 업로드', 'Upload image')}</span><small className="font-bold text-gray-400">JPG · PNG · WebP · 5MB</small></button>
+            </div>
+            {backgroundImageUrl && <div className="overflow-hidden rounded-2xl border-2 border-[#171714] bg-[#f4f1e8]"><div className="relative aspect-video overflow-hidden"><img src={backgroundImageUrl} alt="" className={clsx('h-full w-full', backgroundImageFit === 'contain' ? 'object-contain' : backgroundImageFit === 'tile' ? 'object-none' : 'object-cover')} /><button type="button" onClick={() => setDesignSettings({ backgroundImageUrl: '' })} className="absolute right-3 top-3 rounded-full border-2 border-black bg-[#ff5f35] px-3 py-2 text-[10px] font-black">{tr('제거', 'Remove')}</button></div><div className="grid grid-cols-3 gap-1 border-t-2 border-black bg-white p-2">{(['cover','contain','tile'] as const).map((fit) => <button key={fit} type="button" onClick={() => setDesignSettings({ backgroundImageFit: fit })} className={clsx('rounded-xl py-2 text-[10px] font-black', (backgroundImageFit || 'cover') === fit ? 'bg-black text-white' : 'text-gray-500')}>{fit === 'cover' ? tr('채우기','Cover') : fit === 'contain' ? tr('전체 보기','Contain') : tr('반복','Tile')}</button>)}</div></div>}
+          </div>}
+
+          {backgroundStyle === 'video' && <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setDesignSettings({ backgroundStyle: 'video', backgroundVideoUrl: SAMPLE_BACKGROUND_VIDEO_URL })} className={clsx('overflow-hidden rounded-2xl border-2 bg-white p-1.5 text-[10px] font-black', backgroundVideoUrl === SAMPLE_BACKGROUND_VIDEO_URL ? 'border-black' : 'border-gray-200')}><video src={SAMPLE_BACKGROUND_VIDEO_URL} muted autoPlay loop playsInline className="aspect-video w-full rounded-xl object-cover" /><span className="mt-2 block">{tr('기본 샘플', 'Sample')}</span></button>
+              <button type="button" onClick={() => backgroundVideoInputRef.current?.click()} className="flex min-h-24 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-gray-300 bg-gray-50 text-[10px] font-black hover:border-black"><Video className="h-5 w-5" /><span>{tr('내 영상 업로드', 'Upload video')}</span><small className="font-bold text-gray-400">MP4 · WebM · 15MB</small></button>
+            </div>
+            {backgroundVideoUrl && <div className="overflow-hidden rounded-2xl border-2 border-black bg-black"><div className="relative aspect-video overflow-hidden"><video src={backgroundVideoUrl} muted autoPlay loop playsInline className="h-full w-full object-cover" style={{ filter: `blur(${backgroundVideoBlur ?? 0}px)`, transform: `scale(${1 + (backgroundVideoBlur ?? 0) / 160})` }} /><button type="button" onClick={() => setDesignSettings({ backgroundVideoUrl: '' })} className="absolute right-3 top-3 rounded-full border-2 border-black bg-[#ff5f35] px-3 py-2 text-[10px] font-black">{tr('제거', 'Remove')}</button></div><div className="space-y-2 border-t-2 border-black bg-white px-3 py-3"><div className="flex items-center justify-between text-[10px] font-black"><span>{tr('영상 블러', 'Video blur')}</span><span>{backgroundVideoBlur ?? 0}px</span></div><input type="range" min="0" max="20" step="1" value={backgroundVideoBlur ?? 0} onInput={(event) => setDesignSettings({ backgroundVideoBlur: Number(event.currentTarget.value) })} aria-label={tr('영상 블러 강도', 'Video blur intensity')} className="w-full accent-black" /><p className="text-[10px] font-bold text-gray-400">MP4 · WebM · {tr('최대 15MB · 무음 자동 반복', 'Up to 15MB · muted autoplay loop')}</p></div></div>}
+          </div>}
+
+          {uploadingBackground && <div className="flex min-h-28 items-center justify-center rounded-2xl bg-gray-50"><LoaderCircle className="h-6 w-6 animate-spin text-gray-400" /></div>}
+          <input ref={backgroundImageInputRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={handleBackgroundImageUpload} disabled={Boolean(uploadingBackground)} className="hidden" />
+          <input ref={backgroundVideoInputRef} type="file" accept="video/mp4,video/webm" onChange={handleBackgroundVideoUpload} disabled={Boolean(uploadingBackground)} className="hidden" />
+          </>}
         </div>
       </div>
     );
@@ -681,7 +859,7 @@ const AppearanceEditor = () => {
 
   if (currentView === 'stickers') {
     return (
-      <div className="appearance-editor appearance-editor-stickers space-y-6 animate-fade-in pb-20 font-sans">
+      <div className="appearance-editor appearance-subview appearance-editor-stickers space-y-6 animate-fade-in pb-20 font-sans">
         <button 
           onClick={() => setCurrentView('main')}
           className="flex items-center gap-2 text-lg font-bold text-gray-900 hover:text-indigo-600 transition"
@@ -697,25 +875,25 @@ const AppearanceEditor = () => {
 
           <div className="grid grid-cols-4 sm:grid-cols-5 gap-4">
             {stickers.map((s) => {
-              const isSelected = s.emoji === '🚫' ? activeStickers.length === 0 : activeStickers.some((item) => item.value === s.emoji);
+              const isSelected = s.id === '' ? activeStickers.length === 0 : activeStickers.some((item) => item.value === s.emoji);
               return (
                 <button
                   key={s.id}
-                  onClick={() => s.emoji === '🚫' ? clearAllStickers() : addSticker(s.emoji)}
-                  disabled={s.emoji !== '🚫' && activeStickers.length >= maxPageStickers}
+                  onClick={() => s.id === '' ? clearAllStickers() : addSticker(s.emoji)}
+                  disabled={s.id !== '' && activeStickers.length >= maxPageStickers}
                   className={clsx(
                     "flex flex-col items-center justify-center p-3 rounded-2xl border-2 transition-all gap-1 aspect-square",
                     isSelected ? "border-black bg-gray-50 ring-2 ring-black scale-105" : "border-gray-200 hover:bg-gray-50",
-                    s.emoji !== '🚫' && activeStickers.length >= maxPageStickers && "cursor-not-allowed opacity-45"
+                    s.id !== '' && activeStickers.length >= maxPageStickers && "cursor-not-allowed opacity-45"
                   )}
                 >
-                  {/^(?:https?:\/\/|\/)/.test(s.emoji) ? <img src={s.emoji} alt="" className="h-12 w-12 object-contain" /> : <span className="text-3xl">{s.emoji}</span>}
+                  {s.id === '' ? <span className="flex h-12 w-12 items-center justify-center rounded-full bg-gray-100 text-gray-400 sm:h-16 sm:w-16"><X className="h-6 w-6" /></span> : <img src={s.emoji} alt="" className="h-12 w-12 object-contain sm:h-16 sm:w-16" />}
                   <span className="text-[10px] font-bold text-gray-600">{stickerLabel(s.id, s.label)}</span>
                 </button>
               );
             })}
           </div>
-          {activeStickers.length > 0 && <button type="button" onClick={() => setDesignSettings({ stickers: activeStickers.map((item, index) => ({ ...item, x: 50 + ((index % 5) - 2) * 8, y: 24 + (index % 5) * 7 })) })} className="w-full rounded-2xl border border-gray-200 py-3 text-xs font-black text-gray-700 transition hover:bg-gray-50">{tr('전체 위치 초기화', 'Reset all positions')}</button>}
+          {activeStickers.length > 0 && <button type="button" onClick={() => setDesignSettings({ stickers: activeStickers.map((item) => ({ ...item, x: DEFAULT_STICKER_X, y: DEFAULT_STICKER_Y })) })} className="w-full rounded-2xl border border-gray-200 py-3 text-xs font-black text-gray-700 transition hover:bg-gray-50">{tr('전체 위치 초기화', 'Reset all positions')}</button>}
           <div className="border-t border-gray-100 pt-5">
             <div className="mb-3 flex items-start justify-between gap-3">
               <div><h3 className="text-sm font-black text-gray-900">{tr('움직이는 스티커', 'Animated stickers')}</h3><p className="mt-1 text-xs font-medium text-gray-400">{maxAnimatedStickers === 0 ? tr('스탠다드 플랜부터 사용할 수 있습니다.', 'Available from Standard.') : tr(`현재 플랜에서 최대 ${maxAnimatedStickers}개까지 추가할 수 있습니다.`, `Add up to ${maxAnimatedStickers} on your plan.`)}</p></div>
@@ -730,85 +908,70 @@ const AppearanceEditor = () => {
 
   // Main Design Menu Overview (Screenshot 1)
   return (
-    <div className="appearance-editor appearance-editor-main space-y-8 animate-fade-in pb-20 font-sans">
-      
-      {/* Top Theme Banner Card */}
-      <div 
-        onClick={() => setCurrentView('theme')}
-        className="bg-white p-5 rounded-2xl border border-gray-200 shadow-sm flex items-center justify-between cursor-pointer hover:border-gray-400 transition-all group"
-      >
-        <div className="flex items-center gap-4">
-          <div className="w-12 h-12 rounded-xl bg-gradient-to-tr from-amber-200 via-pink-200 to-indigo-200 flex items-center justify-center border border-gray-200 font-bold text-sm shadow-xs">
-            Aa
-          </div>
-          <div>
-            <h3 className="font-bold text-gray-900 text-sm">{tr('테마', 'Theme')}</h3>
-            <p className="text-xs text-gray-400">{templateType === 'preset' ? (language === 'ko' ? selectedThemeName?.nameKo : selectedThemeName?.nameEn) : tr('사용자 지정 색상', 'Custom Color')}</p>
-          </div>
-        </div>
-        
-        <div className="flex items-center gap-2 text-xs font-semibold text-gray-500 group-hover:text-black">
-          {tr('설정', 'Custom')} <ChevronRight className="w-4 h-4" />
-        </div>
-      </div>
-
-      {/* Customize Section List */}
-      <div className="space-y-3">
-        <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider pl-1">{tr('세부 설정', 'Customize')}</h3>
-
-        <div className="space-y-3">
-          
-          {/* Wallpaper / Colors Row */}
-          <div 
-            onClick={() => setCurrentView('colors')}
-            className="bg-white p-4 rounded-2xl border border-gray-200 shadow-xs flex items-center justify-between cursor-pointer hover:border-gray-400 transition-all group"
-          >
-            <div className="flex items-center gap-4">
-              <div className="w-10 h-10 rounded-xl bg-amber-100 border border-amber-200 flex items-center justify-center">
-                <Palette className="w-5 h-5 text-amber-700" />
-              </div>
-              <span className="font-bold text-sm text-gray-900">{tr('배경·색상·글꼴', 'Background, colors & font')}</span>
+    <div className="appearance-editor appearance-editor-main animate-fade-in pb-20 font-sans">
+      <div className="appearance-settings-list space-y-3">
+        <button
+          type="button"
+          onClick={() => setCurrentView('profile')}
+          className="group flex min-h-[72px] w-full cursor-pointer items-center justify-between rounded-2xl border border-gray-200 bg-white p-4 text-left shadow-xs transition-all hover:-translate-y-0.5 hover:border-gray-400 hover:shadow-md"
+        >
+          <div className="flex min-w-0 items-center gap-4">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-gray-200 bg-gray-100 shadow-xs">
+            {profile.avatarUrl ? <img src={profile.avatarUrl} alt="" className="h-full w-full object-cover" /> : <UserRound className="h-5 w-5 text-gray-500" />}
             </div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-gray-500 group-hover:text-black">
-              {fontFamily.toUpperCase()} <ChevronRight className="w-4 h-4" />
-            </div>
+            <span className="truncate text-sm font-bold text-gray-900">{tr('프로필', 'Profile')}</span>
           </div>
+          <div className="flex min-w-0 shrink-0 items-center gap-2 pl-3 text-xs font-semibold text-gray-500 group-hover:text-black">
+            <span className="max-w-28 truncate">{profile.name || profile.username || tr('설정', 'Edit')}</span><ChevronRight className="h-4 w-4 shrink-0" />
+          </div>
+        </button>
 
-          {/* Buttons Row */}
-          <div 
-            onClick={() => setCurrentView('buttons')}
-            className="bg-white p-4 rounded-2xl border border-gray-200 shadow-xs flex items-center justify-between cursor-pointer hover:border-gray-400 transition-all group"
-          >
+        <button
+          type="button"
+          onClick={() => setCurrentView('theme')}
+          className="group flex min-h-[72px] w-full cursor-pointer items-center justify-between rounded-2xl border border-gray-200 bg-white p-4 text-left shadow-xs transition-all hover:-translate-y-0.5 hover:border-gray-400 hover:shadow-md"
+        >
+          <div className="flex min-w-0 items-center gap-4">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gray-200 bg-gradient-to-tr from-amber-200 via-pink-200 to-indigo-200 text-sm font-bold shadow-xs">Aa</div>
+            <span className="truncate text-sm font-bold text-gray-900">{tr('테마', 'Theme')}</span>
+          </div>
+          <div className="flex min-w-0 shrink-0 items-center gap-2 pl-3 text-xs font-semibold text-gray-500 group-hover:text-black">
+            <span className="max-w-28 truncate">{templateType === 'preset' ? (language === 'ko' ? selectedThemeName?.nameKo : selectedThemeName?.nameEn) : tr('사용자 지정', 'Custom')}</span><ChevronRight className="h-4 w-4 shrink-0" />
+          </div>
+        </button>
+
+        <button type="button" onClick={() => setCurrentView('colors')} className="group flex min-h-[72px] w-full cursor-pointer items-center justify-between rounded-2xl border border-gray-200 bg-white p-4 text-left shadow-xs transition-all hover:-translate-y-0.5 hover:border-gray-400 hover:shadow-md">
             <div className="flex items-center gap-4">
-              <div className="w-10 h-10 rounded-xl bg-indigo-100 border border-indigo-200 flex items-center justify-center">
-                <Square className="w-5 h-5 text-indigo-700" />
-              </div>
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-200 bg-amber-100"><ImageIcon className="h-5 w-5 text-amber-700" /></div>
+              <span className="font-bold text-sm text-gray-900">{tr('배경', 'Background')}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 pl-3 text-xs font-semibold text-gray-500 group-hover:text-black"><span className="h-4 w-4 rounded-full border border-black/10" style={{ backgroundColor: templateType === 'color' ? templateValue : selectedPreset.backgroundColor }} /><ChevronRight className="h-4 w-4 shrink-0" /></div>
+        </button>
+
+        <button type="button" onClick={() => setCurrentView('typography')} className="group flex min-h-[72px] w-full cursor-pointer items-center justify-between rounded-2xl border border-gray-200 bg-white p-4 text-left shadow-xs transition-all hover:-translate-y-0.5 hover:border-gray-400 hover:shadow-md">
+            <div className="flex items-center gap-4">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-100"><Type className="h-5 w-5 text-slate-700" /></div>
+              <span className="font-bold text-sm text-gray-900">{tr('글꼴', 'Typography')}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 pl-3 text-xs font-semibold text-gray-500 group-hover:text-black"><span className="max-w-24 truncate">{fontFamily.toUpperCase()}</span><ChevronRight className="h-4 w-4 shrink-0" /></div>
+        </button>
+
+        <button type="button" onClick={() => setCurrentView('buttons')} className="group flex min-h-[72px] w-full cursor-pointer items-center justify-between rounded-2xl border border-gray-200 bg-white p-4 text-left shadow-xs transition-all hover:-translate-y-0.5 hover:border-gray-400 hover:shadow-md">
+            <div className="flex items-center gap-4">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-indigo-200 bg-indigo-100"><Square className="h-5 w-5 text-indigo-700" /></div>
               <span className="font-bold text-sm text-gray-900">{tr('버튼', 'Buttons')}</span>
             </div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-gray-500 group-hover:text-black capitalize">
-              {buttonStyleLabel} <ChevronRight className="w-4 h-4" />
-            </div>
-          </div>
+            <div className="flex shrink-0 items-center gap-2 pl-3 text-xs font-semibold capitalize text-gray-500 group-hover:text-black"><span>{buttonStyleLabel}</span><ChevronRight className="h-4 w-4 shrink-0" /></div>
+        </button>
 
-          {/* Stickers Row */}
-          <div 
-            onClick={() => setCurrentView('stickers')}
-            className="bg-white p-4 rounded-2xl border border-gray-200 shadow-xs flex items-center justify-between cursor-pointer hover:border-gray-400 transition-all group"
-          >
+        <button type="button" onClick={() => setCurrentView('stickers')} className="group flex min-h-[72px] w-full cursor-pointer items-center justify-between rounded-2xl border border-gray-200 bg-white p-4 text-left shadow-xs transition-all hover:-translate-y-0.5 hover:border-gray-400 hover:shadow-md">
             <div className="flex items-center gap-4">
-              <div className="w-10 h-10 rounded-xl bg-pink-100 border border-pink-200 flex items-center justify-center">
-                <Smile className="w-5 h-5 text-pink-600" />
-              </div>
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-pink-200 bg-pink-100"><Smile className="h-5 w-5 text-pink-600" /></div>
               <span className="font-bold text-sm text-gray-900">{tr('스티커', 'Stickers')}</span>
             </div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-gray-500 group-hover:text-black">
-              {sticker ? sticker : tr('페이지 꾸미기', 'Decorate page')} <ChevronRight className="w-4 h-4" />
-            </div>
-          </div>
-
-        </div>
+            <div className="flex shrink-0 items-center gap-2 pl-3 text-xs font-semibold text-gray-500 group-hover:text-black"><span>{activeStickers.length ? tr(`${activeStickers.length}개`, `${activeStickers.length} added`) : tr('꾸미기', 'Decorate')}</span><ChevronRight className="h-4 w-4 shrink-0" /></div>
+        </button>
       </div>
-
     </div>
   );
 };

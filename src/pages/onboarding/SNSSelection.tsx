@@ -56,8 +56,10 @@ const SNSSelection = () => {
             const Icon = platform.icon;
             return (
               <button
+                type="button"
                 key={platform.id}
                 onClick={() => toggleSelection(platform.id)}
+                aria-pressed={isSelected}
                 className={clsx(
                   'flex flex-col items-center justify-center p-6 rounded-xl border-2 transition-all duration-200',
                   isSelected 

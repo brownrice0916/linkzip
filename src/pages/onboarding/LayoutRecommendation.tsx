@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Check, Share2, X } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { readOnboardingSurvey, writeOnboardingSurvey } from '../../domain/onboardingSurvey';
 import { useStore } from '../../store/useStore';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 
 type LayoutPreset = 'simple-list' | 'spotlight' | 'showcase' | 'storefront';
 
@@ -49,6 +50,9 @@ const LayoutRecommendation = () => {
   const user = useStore((state) => state.user);
   const survey = readOnboardingSurvey(user?.uid);
   const [preview, setPreview] = useState<LayoutPreset | null>(survey?.layoutPreset || null);
+  const previewDialogRef = useRef<HTMLDivElement>(null);
+
+  useModalFocusTrap(Boolean(preview), previewDialogRef, () => setPreview(null));
 
   const recommendationTitle = useMemo(() => {
     const goals = survey?.goals.join(' ') || '';
@@ -83,11 +87,11 @@ const LayoutRecommendation = () => {
       </div>
 
       {preview && (
-        <div className="fixed inset-0 z-50 bg-black/40 p-3 backdrop-blur-sm sm:p-6" role="dialog" aria-modal="true" aria-labelledby="layout-preview-title">
-          <div className="mx-auto flex h-full w-full max-w-2xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-black/40 p-3 backdrop-blur-sm sm:p-6">
+          <div ref={previewDialogRef} className="mx-auto flex h-full w-full max-w-2xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="layout-preview-title" aria-describedby="layout-preview-description" tabIndex={-1}>
             <div className="relative min-h-0 flex-1 overflow-y-auto bg-[#fff0e4]">
               <div className="sticky top-0 z-10 flex items-center justify-between bg-white/90 px-5 py-4 backdrop-blur">
-                <button type="button" className="rounded-full border border-gray-200 bg-white p-3"><Share2 className="h-5 w-5" /></button>
+                <button type="button" className="rounded-full border border-gray-200 bg-white p-3" aria-label="미리보기 공유"><Share2 className="h-5 w-5" /></button>
                 <strong className="text-lg">LinkZip</strong>
                 <button type="button" onClick={() => setPreview(null)} className="rounded-full border border-gray-200 bg-white p-3 transition hover:bg-gray-100" aria-label="미리보기 닫기"><X className="h-5 w-5" /></button>
               </div>
@@ -99,7 +103,7 @@ const LayoutRecommendation = () => {
               </div>
             </div>
             <div className="shrink-0 bg-gray-900 p-4 text-white sm:p-5">
-              <div className="mb-3 flex items-center justify-between"><strong id="layout-preview-title">{layouts.find((item) => item.id === preview)?.name}</strong><span className="text-xs text-gray-300">미리보기 내용은 예시입니다.</span></div>
+              <div className="mb-3 flex items-center justify-between"><strong id="layout-preview-title">{layouts.find((item) => item.id === preview)?.name}</strong><span id="layout-preview-description" className="text-xs text-gray-300">미리보기 내용은 예시입니다.</span></div>
               <div className="grid grid-cols-[0.7fr_1.3fr] gap-3">
                 <button type="button" onClick={() => setPreview(null)} className="rounded-xl bg-white px-4 py-3 font-bold text-gray-900 hover:bg-gray-100">다시 선택</button>
                 <button type="button" onClick={() => applyLayout(preview)} className="flex items-center justify-center gap-2 rounded-xl bg-[#ff5a1f] px-4 py-3 font-extrabold hover:bg-[#ed4b12]"><Check className="h-5 w-5" />이 템플릿으로 적용하기</button>

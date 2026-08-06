@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ChevronDown, X } from 'lucide-react';
 import { useStore, type DonationConfig } from '../../store/useStore';
+import { confirmInPage } from '../../utils/confirmInPage';
 
 interface ProfitAccountModalProps {
   isOpen: boolean;
@@ -45,7 +46,7 @@ export const ProfitAccountModal: React.FC<ProfitAccountModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSave = () => {
+  const handleSave = async () => {
     const cleanBankName = bankName.trim();
     const cleanHolderName = accountOwnerName.trim();
     const cleanAccount = accountNumber.replace(/\D/g, '');
@@ -63,10 +64,10 @@ export const ProfitAccountModal: React.FC<ProfitAccountModalProps> = ({
       return;
     }
 
-    if (!window.confirm(tr(
+    if (!await confirmInPage(tr(
       '계좌 정보가 정확한지 다시 한번 확인해 주세요.\n\n이 정보로 등록할까요?',
       'Please check your account details once more.\n\nRegister this account?',
-    ))) return;
+    ), { confirmLabel: tr('계좌 등록', 'Register'), destructive: false })) return;
 
     onSave({
       accountType: initialData?.accountType || 'personal',
@@ -151,8 +152,8 @@ export const ProfitAccountModal: React.FC<ProfitAccountModalProps> = ({
           {initialData?.accountConnected && onDisconnect && (
             <button
               type="button"
-              onClick={() => {
-                if (!window.confirm(tr('등록된 계좌를 삭제할까요? 후원·판매 블록의 계좌 정보도 함께 삭제됩니다.', 'Remove this account? Account details will also be removed from donation and sales blocks.'))) return;
+              onClick={async () => {
+                if (!await confirmInPage(tr('등록된 계좌를 삭제할까요? 후원·판매 블록의 계좌 정보도 함께 삭제됩니다.', 'Remove this account? Account details will also be removed from donation and sales blocks.'), { confirmLabel: tr('계좌 삭제', 'Remove') })) return;
                 onDisconnect();
                 onClose();
               }}

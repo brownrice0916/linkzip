@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   X, 
@@ -14,6 +14,7 @@ import {
   MessageSquareText,
   BadgeDollarSign,
   MapPinned,
+  Search,
   Lock
 } from 'lucide-react';
 import { FaInstagram } from 'react-icons/fa';
@@ -21,6 +22,7 @@ import { useStore } from '../../store/useStore';
 import { entitlementsForMember, workspaceUsage } from '../../domain/membershipPlans';
 import { requestUpgradePrompt } from '../UpgradePromptHost';
 import { STOREFRONT_AVAILABLE } from '../../config/featureFlags';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 
 interface AddBlockModalProps {
   isOpen: boolean;
@@ -38,6 +40,8 @@ interface AddBlockOption {
   iconColor?: string;
   disabled?: boolean;
   locked?: boolean;
+  recommended?: boolean;
+  disabledLabel?: string;
 }
 
 export const AddBlockModal: React.FC<AddBlockModalProps> = ({
@@ -53,13 +57,10 @@ export const AddBlockModal: React.FC<AddBlockModalProps> = ({
   const entitlements = entitlementsForMember(membershipPlan, membershipGrant);
   const sharedFileMb = Math.round(entitlements.maxSharedFileBytes / 1024 / 1024);
   const usage = workspaceUsage({ customLinks });
+  const hasSearchBlock = customLinks.some((block) => block.type === 'search');
+  const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => { document.body.style.overflow = previousOverflow; };
-  }, [isOpen]);
+  useModalFocusTrap(isOpen, dialogRef, onClose);
 
   if (!isOpen) return null;
 
@@ -189,21 +190,39 @@ export const AddBlockModal: React.FC<AddBlockModalProps> = ({
           iconColor: 'text-white' 
         },
       ]
+    },
+    {
+      title: tr('페이지 기능', 'Page features'),
+      blocks: [
+        {
+          id: 'search',
+          label: tr('페이지 내 검색', 'Search this page'),
+          desc: tr('방문자가 링크, 그룹, 일정과 상품을 빠르게 찾을 수 있습니다.', 'Help visitors quickly find links, groups, schedules, and products.'),
+          icon: Search,
+          bgColor: 'bg-violet-600',
+          iconColor: 'text-white',
+          recommended: usage.blocks >= 8 && !hasSearchBlock,
+          disabled: hasSearchBlock,
+          disabledLabel: tr('추가됨', 'Added'),
+        },
+      ],
     }
   ];
 
   return createPortal(
     <div className="fixed inset-0 z-[10000] flex items-center justify-center overflow-y-auto bg-black/60 p-4 font-sans backdrop-blur-xs max-sm:items-stretch max-sm:p-0">
-      <div className="relative my-auto flex max-h-[90dvh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-gray-200 bg-white shadow-2xl animate-in fade-in zoom-in-95 max-sm:my-0 max-sm:max-h-none max-sm:h-[100dvh] max-sm:rounded-none max-sm:border-0">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="add-block-title" tabIndex={-1} className="relative my-auto flex max-h-[90dvh] w-full max-w-3xl flex-col overflow-hidden rounded-3xl border border-gray-200 bg-white shadow-2xl animate-in fade-in zoom-in-95 max-sm:my-0 max-sm:max-h-none max-sm:h-[100dvh] max-sm:rounded-none max-sm:border-0">
         
         {/* Modal Header */}
         <div className="px-8 py-6 border-b border-gray-100 flex items-center justify-between shrink-0 bg-white">
           <div>
-            <h2 className="text-xl font-extrabold text-gray-900 tracking-tight">{tr('블록 추가', 'Add a block')}</h2>
+            <h2 id="add-block-title" className="text-xl font-extrabold text-gray-900 tracking-tight">{tr('블록 추가', 'Add a block')}</h2>
             <p className="text-xs text-gray-500 font-medium">{tr('추가할 블록 유형을 선택하세요.', 'Choose a block type to add.')}</p>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label={tr('블록 추가 창 닫기', 'Close add block dialog')}
             className="p-2 text-gray-400 hover:text-black rounded-full hover:bg-gray-100 transition cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -258,7 +277,8 @@ export const AddBlockModal: React.FC<AddBlockModalProps> = ({
                       <div className="min-w-0 flex-1 space-y-1">
                         <h4 className="flex items-center gap-2 text-xs font-black text-gray-900 group-hover:text-black">
                           <span className="truncate">{b.label}</span>
-                          {b.disabled && <span className="shrink-0 rounded-full bg-gray-200 px-2 py-0.5 text-[9px] font-black text-gray-600">{tr('준비 중', 'Coming soon')}</span>}
+                          {b.recommended && <span className="shrink-0 rounded-full bg-violet-100 px-2 py-0.5 text-[9px] font-black text-violet-700">{tr('추천', 'Recommended')}</span>}
+                          {b.disabled && <span className="shrink-0 rounded-full bg-gray-200 px-2 py-0.5 text-[9px] font-black text-gray-600">{b.disabledLabel || tr('준비 중', 'Coming soon')}</span>}
                           {locked && <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[9px] font-black text-amber-700">{tr('업그레이드', 'Upgrade')}</span>}
                         </h4>
                         <p className="text-[11px] font-semibold text-gray-500 leading-relaxed line-clamp-2">

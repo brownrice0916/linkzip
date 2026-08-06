@@ -1,10 +1,12 @@
 import { useState } from 'react';
-import { ArrowLeft, Check, ExternalLink, ImagePlus, PackagePlus, Save, ShoppingBag, Trash2, WalletCards } from 'lucide-react';
+import { ArrowLeft, Check, ExternalLink, ImagePlus, PackagePlus, Pencil, Save, ShoppingBag, Trash2, WalletCards } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { uploadPublicImage } from '../services/storageService';
 import { saveUserProfilesData } from '../services/userService';
-import { useStore, type StorefrontProductItem, type StorefrontSettings } from '../store/useStore';
+import { useStore, type ProductItem, type StorefrontProductItem, type StorefrontSettings } from '../store/useStore';
 import { ProfitAccountModal } from '../components/admin/ProfitAccountModal';
+import { ProductRegistrationModal } from '../components/admin/ProductRegistrationModal';
+import { confirmInPage } from '../utils/confirmInPage';
 
 const LEGACY_ACCENT = '#ceff4f';
 const LEGACY_BACKGROUND = '#f7f3ea';
@@ -43,13 +45,17 @@ const StoreEditorPage = () => {
     cardStyle: current?.cardStyle || 'soft',
     sellerType: current?.sellerType,
     checkoutAvailability: 'internal',
-    products: current?.products || [],
+    products: (current?.products || []).map(({ externalPurchaseUrl: _legacyExternalUrl, ...product }) => product),
   }));
   const [uploading, setUploading] = useState(false);
   const [uploadingProductId, setUploadingProductId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [productEditor, setProductEditor] = useState<{
+    salesType: 'digital_file' | 'product';
+    productId?: string;
+  } | null>(null);
   const products = draft.products || [];
 
   const persist = async (next: StorefrontSettings, showToast = true) => {
@@ -121,17 +127,22 @@ const StoreEditorPage = () => {
     }));
   };
 
-  const addProduct = () => {
-    const product: StorefrontProductItem = {
-      id: `store-product-${Date.now()}`,
-      name: '새 상품',
-      price: 100,
-      description: '',
-      productType: 'product',
-      shippingFee: 3000,
-    };
-    setDraft((value) => ({ ...value, products: [...(value.products || []), product] }));
-  };
+  const activeStoreProduct = productEditor?.productId
+    ? products.find((product) => product.id === productEditor.productId)
+    : undefined;
+
+  const toProductItem = (product?: StorefrontProductItem): ProductItem | undefined => product ? ({
+    id: product.id,
+    name: product.name,
+    price: product.price,
+    fileName: product.fileName,
+    filePath: product.filePath,
+    fileUrl: product.fileUrl,
+    discountPrice: product.discountPrice,
+    stock: product.stock,
+    orderNote: product.orderNote || product.description,
+    shippingFee: product.shippingFee,
+  }) : undefined;
 
   const uploadProductImage = async (productId: string, file?: File) => {
     if (!file || !state.user?.uid) return;
@@ -155,7 +166,7 @@ const StoreEditorPage = () => {
   };
 
   const removeStore = async () => {
-    if (!window.confirm('샵만 홈에서 숨길까요?\n등록한 상품은 삭제되지 않습니다.')) return;
+    if (!await confirmInPage('샵만 홈에서 숨길까요?\n등록한 상품은 삭제되지 않습니다.', { confirmLabel: '샵 숨기기' })) return;
     await persist({ ...draft, enabled: false }, false);
     navigate('/admin');
   };
@@ -259,9 +270,12 @@ const StoreEditorPage = () => {
             </div>
 
             <div className="border-t-2 border-black/10 pt-6">
-              <div className="mb-4 flex items-center justify-between gap-3">
-                <div><p className="text-base font-black">샵 상품 {products.length}개</p><p className="mt-1 text-xs font-semibold text-black/45">기존 실물 상품 판매 블록과 별도로 관리됩니다.</p></div>
-                <button type="button" onClick={addProduct} className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-black px-4 py-2.5 text-xs font-black text-white"><PackagePlus className="h-4 w-4" /> 상품 추가</button>
+              <div className="mb-4 space-y-3">
+                <div><p className="text-base font-black">샵 상품 {products.length}개</p><p className="mt-1 text-xs font-semibold text-black/45">블록 추가의 상품 판매와 같은 방식으로 등록합니다.</p></div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button type="button" onClick={() => setProductEditor({ salesType: 'digital_file' })} className="flex cursor-pointer items-center justify-center gap-1.5 rounded-2xl border-2 border-black bg-white px-3 py-3 text-xs font-black transition hover:bg-gray-100"><PackagePlus className="h-4 w-4" /> 디지털 상품 추가</button>
+                  <button type="button" onClick={() => setProductEditor({ salesType: 'product' })} className="flex cursor-pointer items-center justify-center gap-1.5 rounded-2xl bg-black px-3 py-3 text-xs font-black text-white transition hover:bg-gray-800"><PackagePlus className="h-4 w-4" /> 실물 상품 추가</button>
+                </div>
               </div>
               {products.length === 0 ? <div className="rounded-2xl border-2 border-dashed border-black/15 px-4 py-10 text-center text-xs font-bold text-black/35">샵에 진열할 상품을 추가해 보세요.</div> : <div className="space-y-3">
                 {products.map((product) => <article key={product.id} className="grid gap-3 rounded-2xl border-2 border-black/10 p-3 sm:grid-cols-[88px_1fr_auto]">
@@ -270,20 +284,16 @@ const StoreEditorPage = () => {
                     <span className="absolute inset-0 flex items-center justify-center bg-black/55 text-[10px] font-black text-white opacity-0 transition group-hover:opacity-100">{uploadingProductId === product.id ? '업로드 중' : '이미지'}</span>
                     <input type="file" accept="image/*" disabled={uploadingProductId === product.id} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; void uploadProductImage(product.id, file); }} className="sr-only" />
                   </label>
-                  <div className="grid min-w-0 gap-2 sm:grid-cols-[1fr_130px_130px]">
-                    <input value={product.name} maxLength={60} onChange={(event) => updateProduct(product.id, { name: event.target.value })} className="min-w-0 rounded-xl border border-black/10 px-3 py-2.5 text-sm font-black outline-none focus:border-black" placeholder="상품 이름" />
-                    <label className={`flex items-center rounded-xl border px-3 focus-within:border-black ${product.price < 100 ? 'border-red-400 bg-red-50' : 'border-black/10'}`}><input type="number" min="100" step="100" value={product.price} onChange={(event) => updateProduct(product.id, { price: Math.max(0, Math.floor(Number(event.target.value) || 0)) })} className="min-w-0 flex-1 bg-transparent py-2.5 text-right text-sm font-black outline-none" aria-label={`${product.name} 가격, 최소 100원`} /><span className="ml-1 text-xs font-bold text-black/40">원</span></label>
-                    <label className="flex items-center rounded-xl border border-black/10 px-3 focus-within:border-black"><span className="mr-2 shrink-0 text-[10px] font-bold text-black/40">배송비</span><input type="number" min="0" value={product.shippingFee ?? 3000} onChange={(event) => updateProduct(product.id, { shippingFee: Math.max(0, Number(event.target.value) || 0) })} className="min-w-0 flex-1 py-2.5 text-right text-sm font-black outline-none" /><span className="ml-1 text-xs font-bold text-black/40">원</span></label>
-                    <input value={product.description || ''} maxLength={120} onChange={(event) => updateProduct(product.id, { description: event.target.value })} className="min-w-0 rounded-xl border border-black/10 px-3 py-2.5 text-xs font-semibold outline-none focus:border-black sm:col-span-3" placeholder="상품 설명" />
+                  <div className="min-w-0 self-center">
+                    <div className="flex flex-wrap items-center gap-2"><span className="rounded-full bg-gray-100 px-2 py-1 text-[10px] font-black text-gray-600">{product.productType === 'digital_file' ? '디지털 상품' : '실물 상품'}</span>{product.discountPrice != null && <span className="rounded-full bg-red-50 px-2 py-1 text-[10px] font-black text-red-600">할인 적용</span>}</div>
+                    <p className="mt-2 truncate text-sm font-black">{product.name}</p>
+                    <p className="mt-1 text-xs font-black">{(product.discountPrice ?? product.price).toLocaleString()}원{product.discountPrice != null && <span className="ml-2 text-[10px] text-black/35 line-through">{product.price.toLocaleString()}원</span>}</p>
+                    <p className="mt-1 truncate text-[11px] font-semibold text-black/40">{product.productType === 'digital_file' ? (product.fileName || '업로드 파일 없음') : `배송비 ${(product.shippingFee || 0).toLocaleString()}원`}</p>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 sm:col-start-2 sm:col-span-2" aria-label="상품 유형">
-                    {([['digital_file', '디지털 상품'], ['product', '실물 상품']] as const).map(([value, label]) => <button key={value} type="button" onClick={() => updateProduct(product.id, { productType: value, shippingFee: value === 'digital_file' ? 0 : (product.shippingFee || 3000) })} className={`cursor-pointer rounded-xl border-2 px-3 py-2.5 text-xs font-black ${product.productType === value || (!product.productType && value === 'product') ? 'border-black bg-black text-white' : 'border-black/10 bg-white'}`}>{label}</button>)}
+                  <div className="flex items-center gap-1 self-center">
+                    <button type="button" onClick={() => setProductEditor({ salesType: product.productType || 'product', productId: product.id })} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-black/45 transition hover:bg-gray-100 hover:text-black" aria-label={`${product.name} 수정`}><Pencil className="h-4 w-4" /></button>
+                    <button type="button" onClick={() => setDraft((value) => ({ ...value, products: (value.products || []).filter((item) => item.id !== product.id) }))} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-black/30 transition hover:bg-red-50 hover:text-red-500" aria-label={`${product.name} 삭제`}><Trash2 className="h-4 w-4" /></button>
                   </div>
-                  <label className="text-[10px] font-black sm:col-start-2 sm:col-span-2">외부 구매 링크
-                    <input value={product.externalPurchaseUrl || ''} onChange={(event) => updateProduct(product.id, { externalPurchaseUrl: event.target.value })} className="mt-1.5 w-full rounded-xl border border-black/10 px-3 py-2.5 text-xs font-semibold outline-none focus:border-black" placeholder="예: smartstore.naver.com/myshop/products/123" />
-                    <span className="mt-1 block font-semibold text-black/35">선택 입력이에요. 입력하면 LinkZip 주문 대신 이 주소로 이동합니다.</span>
-                  </label>
-                  <button type="button" onClick={() => setDraft((value) => ({ ...value, products: (value.products || []).filter((item) => item.id !== product.id) }))} className="flex h-10 w-10 cursor-pointer items-center justify-center justify-self-end rounded-full text-black/30 transition hover:bg-red-50 hover:text-red-500" aria-label={`${product.name} 삭제`}><Trash2 className="h-4 w-4" /></button>
                 </article>)}
               </div>}
             </div>
@@ -311,6 +321,28 @@ const StoreEditorPage = () => {
       </div>
 
       {saved && <div className="fixed bottom-6 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black px-5 py-3 text-sm font-black text-white shadow-xl"><Check className="h-4 w-4 text-white" /> 샵 설정을 저장했어요</div>}
+      <ProductRegistrationModal
+        isOpen={productEditor !== null}
+        salesType={productEditor?.salesType || 'product'}
+        initialProduct={toProductItem(activeStoreProduct)}
+        onClose={() => setProductEditor(null)}
+        onRegister={(product) => {
+          const existing = products.find((item) => item.id === product.id);
+          const nextProduct: StorefrontProductItem = {
+            ...existing,
+            ...product,
+            description: product.orderNote || existing?.description || '',
+            productType: productEditor?.salesType || existing?.productType || 'product',
+          };
+          setDraft((value) => ({
+            ...value,
+            products: existing
+              ? (value.products || []).map((item) => item.id === product.id ? nextProduct : item)
+              : [...(value.products || []), nextProduct],
+          }));
+          setProductEditor(null);
+        }}
+      />
       <ProfitAccountModal
         isOpen={accountOpen}
         onClose={() => setAccountOpen(false)}

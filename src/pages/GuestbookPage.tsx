@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import clsx from 'clsx';
 import { useStore, type UserProfile } from '../store/useStore';
+import { confirmInPage } from '../utils/confirmInPage';
 import { resolveUserByUsername } from '../services/userService';
 import {
   addGuestbookEntry,
@@ -28,17 +29,26 @@ import {
   deleteGuestbookEntryWithPassword,
   deleteGuestbookReply,
   deleteGuestbookReplyWithPassword,
+  fetchNextGuestbookPage,
+  fetchNextGuestbookRepliesPage,
   setGuestbookEntryHidden,
-  subscribeToGuestbook,
-  subscribeToGuestbookReplies,
+  guestbookSubmissionErrorMessage,
+  subscribeToGuestbookPage,
+  subscribeToGuestbookRepliesPage,
   updateGuestbookEntryAsUser,
   updateGuestbookEntryWithPassword,
   updateGuestbookReplyAsUser,
   updateGuestbookReplyWithPassword,
   type GuestbookEntry,
+  type GuestbookPageCursor,
   type GuestbookReply,
 } from '../services/guestbookService';
 import { normalizeUsername } from '../domain/profileData';
+import { mergeGuestbookItems } from '../domain/guestbookPagination';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+
+const newestFirst = <T extends { id: string; createdAt: { seconds?: number } | null }>(a: T, b: T) =>
+  (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0) || b.id.localeCompare(a.id);
 
 const GuestbookPage = () => {
   const { username } = useParams<{ username: string }>();
@@ -51,6 +61,14 @@ const GuestbookPage = () => {
   const [targetOwnerUid, setTargetOwnerUid] = useState('');
   const [entries, setEntries] = useState<GuestbookEntry[]>([]);
   const [replies, setReplies] = useState<GuestbookReply[]>([]);
+  const [entriesLoading, setEntriesLoading] = useState(true);
+  const [repliesLoading, setRepliesLoading] = useState(true);
+  const [entriesError, setEntriesError] = useState(false);
+  const [repliesError, setRepliesError] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMoreEntries, setHasMoreEntries] = useState(false);
+  const [hasMoreReplies, setHasMoreReplies] = useState(false);
+  const [retryAttempt, setRetryAttempt] = useState(0);
   const [composerOpen, setComposerOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<GuestbookEntry | null>(null);
   const [authorName, setAuthorName] = useState('');
@@ -67,6 +85,11 @@ const GuestbookPage = () => {
   const [editingReply, setEditingReply] = useState<GuestbookReply | null>(null);
   const [submittingReplyId, setSubmittingReplyId] = useState<string | null>(null);
   const [busyReplyId, setBusyReplyId] = useState<string | null>(null);
+  const composerDialogRef = useRef<HTMLDivElement>(null);
+  const entriesCursorRef = useRef<GuestbookPageCursor | null>(null);
+  const repliesCursorRef = useRef<GuestbookPageCursor | null>(null);
+  const entriesExtendedRef = useRef(false);
+  const repliesExtendedRef = useRef(false);
 
   const isProfileOwner = Boolean(currentUser && targetOwnerUid && currentUser.uid === targetOwnerUid);
   const signedInName = (isProfileOwner ? profile?.name?.trim() : '')
@@ -101,13 +124,47 @@ const GuestbookPage = () => {
 
   useEffect(() => {
     if (!cleanUsername) return;
-    return subscribeToGuestbook(cleanUsername, setEntries, (error) => console.warn('Guestbook listener error:', error));
-  }, [cleanUsername]);
+    setEntries([]);
+    setEntriesLoading(true);
+    setEntriesError(false);
+    setHasMoreEntries(false);
+    entriesCursorRef.current = null;
+    entriesExtendedRef.current = false;
+    return subscribeToGuestbookPage(cleanUsername, (page) => {
+      if (!entriesExtendedRef.current) {
+        entriesCursorRef.current = page.cursor;
+        setHasMoreEntries(page.hasMore);
+      }
+      setEntries((current) => mergeGuestbookItems(current, page.items).sort(newestFirst));
+      setEntriesLoading(false);
+    }, (error) => {
+      console.warn('Guestbook listener error:', error);
+      setEntriesLoading(false);
+      setEntriesError(true);
+    });
+  }, [cleanUsername, retryAttempt]);
 
   useEffect(() => {
     if (!cleanUsername) return;
-    return subscribeToGuestbookReplies(cleanUsername, setReplies, (error) => console.warn('Guestbook reply listener error:', error));
-  }, [cleanUsername]);
+    setReplies([]);
+    setRepliesLoading(true);
+    setRepliesError(false);
+    setHasMoreReplies(false);
+    repliesCursorRef.current = null;
+    repliesExtendedRef.current = false;
+    return subscribeToGuestbookRepliesPage(cleanUsername, (page) => {
+      if (!repliesExtendedRef.current) {
+        repliesCursorRef.current = page.cursor;
+        setHasMoreReplies(page.hasMore);
+      }
+      setReplies((current) => mergeGuestbookItems(current, page.items).sort(newestFirst));
+      setRepliesLoading(false);
+    }, (error) => {
+      console.warn('Guestbook reply listener error:', error);
+      setRepliesLoading(false);
+      setRepliesError(true);
+    });
+  }, [cleanUsername, retryAttempt]);
 
   useEffect(() => {
     if (!isProfileOwner || !currentUser || !profile?.name) return;
@@ -130,6 +187,8 @@ const GuestbookPage = () => {
     setEditPassword('');
     setIsSecret(false);
   };
+
+  useModalFocusTrap(composerOpen, composerDialogRef, closeComposer);
 
   const openNewComposer = () => {
     setEditingEntry(null);
@@ -176,6 +235,9 @@ const GuestbookPage = () => {
           }
           await updateGuestbookEntryWithPassword(editingEntry.id, cleanUsername, editPassword, changes);
         }
+        setEntries((current) => current.map((entry) => entry.id === editingEntry.id
+          ? { ...entry, ...changes }
+          : entry));
       } else {
         await addGuestbookEntry({
           targetUsername: cleanUsername,
@@ -192,7 +254,9 @@ const GuestbookPage = () => {
       window.setTimeout(() => setSubmittedSuccess(false), 2500);
     } catch (error) {
       console.error('Failed to save guestbook:', error);
-      alert(editingEntry ? '비밀번호가 맞지 않거나 편집 권한이 없습니다.' : '방명록 등록 중 오류가 발생했습니다.');
+      alert(editingEntry
+        ? '비밀번호가 맞지 않거나 편집 권한이 없습니다.'
+        : guestbookSubmissionErrorMessage(error, '방명록 등록 중 오류가 발생했습니다.'));
     } finally {
       setSubmitting(false);
     }
@@ -202,6 +266,9 @@ const GuestbookPage = () => {
     setBusyEntryId(entry.id);
     try {
       await setGuestbookEntryHidden(entry.id, !entry.isHidden);
+      setEntries((current) => current.map((item) => item.id === entry.id
+        ? { ...item, isHidden: !entry.isHidden }
+        : item));
     } catch (error) {
       console.error('Failed to hide guestbook entry:', error);
       alert('숨김 상태를 변경하지 못했습니다.');
@@ -216,7 +283,7 @@ const GuestbookPage = () => {
       alert('작성할 때 설정한 비밀번호를 입력해주세요.');
       return;
     }
-    if (!window.confirm('작성한 방명록과 답글을 모두 삭제할까요?')) return;
+    if (!await confirmInPage('작성한 방명록과 답글을 모두 삭제할까요?', { confirmLabel: '방명록 삭제' })) return;
     const replyIds = replies.filter((reply) => reply.entryId === editingEntry.id).map((reply) => reply.id);
     setSubmitting(true);
     try {
@@ -225,6 +292,8 @@ const GuestbookPage = () => {
       } else {
         await deleteGuestbookEntryWithPassword(editingEntry.id, cleanUsername, editPassword, replyIds);
       }
+      setEntries((current) => current.filter((entry) => entry.id !== editingEntry.id));
+      setReplies((current) => current.filter((reply) => reply.entryId !== editingEntry.id));
       closeComposer();
     } catch (error) {
       console.error('Failed to delete own guestbook entry:', error);
@@ -235,10 +304,12 @@ const GuestbookPage = () => {
   };
 
   const handleDelete = async (entry: GuestbookEntry) => {
-    if (!window.confirm('이 방명록과 답글을 모두 삭제할까요? 삭제 후 복구할 수 없습니다.')) return;
+    if (!await confirmInPage('이 방명록과 답글을 모두 삭제할까요? 삭제 후 복구할 수 없습니다.', { confirmLabel: '영구 삭제' })) return;
     setBusyEntryId(entry.id);
     try {
       await deleteGuestbookEntry(entry.id, replies.filter((reply) => reply.entryId === entry.id).map((reply) => reply.id));
+      setEntries((current) => current.filter((item) => item.id !== entry.id));
+      setReplies((current) => current.filter((reply) => reply.entryId !== entry.id));
     } catch (error) {
       console.error('Failed to delete guestbook entry:', error);
       alert('방명록을 삭제하지 못했습니다.');
@@ -272,6 +343,9 @@ const GuestbookPage = () => {
           }
           await updateGuestbookReplyWithPassword(editingReply.id, cleanUsername, replyEditPassword, replyName, trimmedContent);
         }
+        setReplies((current) => current.map((reply) => reply.id === editingReply.id
+          ? { ...reply, authorName: replyName, content: trimmedContent }
+          : reply));
       } else {
         await addGuestbookReply({
           entryId,
@@ -289,17 +363,20 @@ const GuestbookPage = () => {
       setReplyEditPassword('');
     } catch (error) {
       console.error('Failed to submit guestbook reply:', error);
-      alert('답글 등록 중 오류가 발생했습니다.');
+      alert(editingReply
+        ? '비밀번호가 맞지 않거나 답글 편집 권한이 없습니다.'
+        : guestbookSubmissionErrorMessage(error, '답글 등록 중 오류가 발생했습니다.'));
     } finally {
       setSubmittingReplyId(null);
     }
   };
 
   const handleDeleteReply = async (reply: GuestbookReply) => {
-    if (!window.confirm('이 답글을 삭제할까요?')) return;
+    if (!await confirmInPage('이 답글을 삭제할까요?', { confirmLabel: '답글 삭제' })) return;
     setBusyReplyId(reply.id);
     try {
       await deleteGuestbookReply(reply.id);
+      setReplies((current) => current.filter((item) => item.id !== reply.id));
     } catch (error) {
       console.error('Failed to delete guestbook reply:', error);
       alert('답글을 삭제하지 못했습니다.');
@@ -314,7 +391,7 @@ const GuestbookPage = () => {
       alert('답글 작성 시 설정한 비밀번호를 입력해주세요.');
       return;
     }
-    if (!window.confirm('작성한 답글을 삭제할까요?')) return;
+    if (!await confirmInPage('작성한 답글을 삭제할까요?', { confirmLabel: '답글 삭제' })) return;
     setSubmittingReplyId(entryId);
     try {
       if (currentUser) {
@@ -322,6 +399,7 @@ const GuestbookPage = () => {
       } else {
         await deleteGuestbookReplyWithPassword(editingReply.id, cleanUsername, replyEditPassword);
       }
+      setReplies((current) => current.filter((reply) => reply.id !== editingReply.id));
       setReplyingToId(null);
       setEditingReply(null);
       setReplyAuthorName('');
@@ -332,6 +410,41 @@ const GuestbookPage = () => {
       alert('비밀번호가 맞지 않거나 삭제 권한이 없습니다.');
     } finally {
       setSubmittingReplyId(null);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    setEntriesError(false);
+    setRepliesError(false);
+    try {
+      const [entryPage, replyPage] = await Promise.all([
+        hasMoreEntries && entriesCursorRef.current
+          ? fetchNextGuestbookPage(cleanUsername, entriesCursorRef.current)
+          : null,
+        hasMoreReplies && repliesCursorRef.current
+          ? fetchNextGuestbookRepliesPage(cleanUsername, repliesCursorRef.current)
+          : null,
+      ]);
+      if (entryPage) {
+        entriesExtendedRef.current = true;
+        entriesCursorRef.current = entryPage.cursor;
+        setEntries((current) => mergeGuestbookItems(current, entryPage.items).sort(newestFirst));
+        setHasMoreEntries(entryPage.hasMore);
+      }
+      if (replyPage) {
+        repliesExtendedRef.current = true;
+        repliesCursorRef.current = replyPage.cursor;
+        setReplies((current) => mergeGuestbookItems(current, replyPage.items).sort(newestFirst));
+        setHasMoreReplies(replyPage.hasMore);
+      }
+    } catch (error) {
+      console.warn('Unable to load more guestbook items:', error);
+      setEntriesError(true);
+      setRepliesError(true);
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -370,17 +483,32 @@ const GuestbookPage = () => {
 
         <section className="space-y-4">
           <div className="flex items-center justify-between px-2">
-            <h2 className="text-xs font-black tracking-wide text-gray-700">등록된 방명록 ({visibleEntries.length})</h2>
+            <h2 className="text-xs font-black tracking-wide text-gray-700">불러온 방명록 ({visibleEntries.length})</h2>
             {isProfileOwner && <span className="flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-1 text-[10px] font-bold text-amber-700"><Crown className="h-3 w-3" /> 주인장 관리 모드</span>}
           </div>
 
-          {visibleEntries.length === 0 ? (
+          {(entriesError || repliesError) && (
+            <div role="alert" className="space-y-3 rounded-3xl border border-red-200 bg-white p-6 text-center">
+              <p className="text-xs font-bold text-red-700">방명록을 불러오지 못했습니다. 잠시 후 다시 시도해주세요.</p>
+              <button type="button" onClick={() => setRetryAttempt((attempt) => attempt + 1)} className="min-h-11 rounded-full bg-[#171714] px-5 py-2 text-xs font-extrabold text-white transition hover:bg-black focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#ff5f35]">
+                다시 시도
+              </button>
+            </div>
+          )}
+
+          {entriesLoading ? (
+            <div aria-live="polite" className="rounded-3xl border border-gray-200 bg-white p-10 text-center text-xs font-bold text-gray-500">
+              방명록을 불러오는 중입니다…
+            </div>
+          ) : !entriesError && visibleEntries.length === 0 ? (
             <div className="space-y-2 rounded-3xl border border-gray-200 bg-white p-10 text-center text-gray-400">
               <MessageSquare className="mx-auto h-8 w-8 text-gray-300" />
               <p className="text-xs font-bold">아직 작성된 방명록이 없습니다.</p>
             </div>
           ) : visibleEntries.map((entry) => {
-            const entryReplies = replies.filter((reply) => reply.entryId === entry.id);
+            const entryReplies = replies
+              .filter((reply) => reply.entryId === entry.id)
+              .sort((a, b) => -newestFirst(a, b));
             const entryIsOwner = Boolean(entry.authorUid && entry.authorUid === targetOwnerUid);
             const canAccountEdit = Boolean(currentUser && entry.authorUid === currentUser.uid);
             const canPasswordEdit = !currentUser && entry.hasEditPassword;
@@ -429,15 +557,29 @@ const GuestbookPage = () => {
               </article>
             );
           })}
+
+          {!entriesLoading && repliesLoading && visibleEntries.length > 0 && (
+            <p aria-live="polite" className="text-center text-xs font-bold text-gray-500">답글을 불러오는 중입니다…</p>
+          )}
+
+          {!entriesLoading && !repliesLoading && !entriesError && !repliesError && (hasMoreEntries || hasMoreReplies) && (
+            <button type="button" disabled={loadingMore} onClick={() => void handleLoadMore()} className="mx-auto flex min-h-11 min-w-28 items-center justify-center rounded-full border-2 border-[#171714] bg-white px-6 py-2.5 text-xs font-extrabold text-[#171714] transition hover:bg-[#ffcf4a] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#ff5f35]">
+              {loadingMore ? '불러오는 중…' : '더 보기'}
+            </button>
+          )}
+
+          {!entriesLoading && !repliesLoading && visibleEntries.length > 0 && !hasMoreEntries && !hasMoreReplies && !entriesError && !repliesError && (
+            <p className="text-center text-[11px] font-bold text-gray-400">모든 방명록과 답글을 불러왔습니다.</p>
+          )}
         </section>
       </div>
 
       {composerOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 sm:items-center sm:p-4" onMouseDown={(event) => { if (event.target === event.currentTarget && !submitting) closeComposer(); }}>
-          <div role="dialog" aria-modal="true" aria-label={editingEntry ? '방명록 편집' : '방명록 작성'} className="w-full max-w-lg rounded-t-3xl bg-white p-6 shadow-2xl sm:rounded-3xl">
+          <div ref={composerDialogRef} role="dialog" aria-modal="true" aria-label={editingEntry ? '방명록 편집' : '방명록 작성'} tabIndex={-1} className="w-full max-w-lg rounded-t-3xl bg-white p-6 shadow-2xl sm:rounded-3xl">
             <div className="mb-5 flex items-center justify-between">
               <div><h2 className="text-lg font-black text-gray-900">{editingEntry ? '방명록 편집' : '방명록 작성'}</h2><p className="mt-1 text-[11px] font-medium text-gray-500">{currentUser ? `${signedInName}(으)로 작성합니다.` : '비밀번호는 나중에 글을 편집할 때 사용합니다.'}</p></div>
-              <button type="button" onClick={closeComposer} className="cursor-pointer rounded-full bg-gray-100 p-2.5 text-gray-500 transition hover:bg-gray-200 hover:text-gray-900"><X className="h-5 w-5" /></button>
+              <button type="button" aria-label="방명록 작성 창 닫기" onClick={closeComposer} className="cursor-pointer rounded-full bg-gray-100 p-2.5 text-gray-500 transition hover:bg-gray-200 hover:text-gray-900"><X className="h-5 w-5" /></button>
             </div>
             <form onSubmit={handleSubmit} className="space-y-3">
               {!currentUser && <div><label className="mb-1 block text-[11px] font-bold text-gray-600">작성자 닉네임</label>{editingEntry?.authorName === '익명' ? <div className="rounded-xl border border-gray-200 bg-gray-100 p-3 text-xs font-bold text-gray-500">익명 · 이름은 변경할 수 없습니다.</div> : <input type="text" value={authorName} onChange={(event) => setAuthorName(event.target.value)} placeholder="미입력 시 익명" maxLength={50} className="w-full rounded-xl border border-gray-200 bg-gray-50 p-3 text-base font-semibold outline-none transition focus:border-[#ff5f35] focus:bg-white" />}</div>}

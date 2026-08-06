@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import BusinessFooter from '../components/BusinessFooter';
@@ -48,6 +48,12 @@ const documents: Record<string, LegalDocument> = {
 const LegalPage: React.FC = () => {
   const { pathname } = useLocation();
   const document = documents[pathname] || documents['/terms'];
+
+  useEffect(() => {
+    const previousTitle = window.document.title;
+    window.document.title = `${document.title} | LinkZip`;
+    return () => { window.document.title = previousTitle; };
+  }, [document.title]);
 
   return (
     <div className="min-h-screen bg-[#f6f7f9] text-gray-950">

@@ -45,6 +45,25 @@ import {
   isSiteAdmin,
   normalizeInviteCode,
 } from "./betaAccess.js";
+import {canCreateMarketplaceTossOrder} from "./paymentEnvironment.js";
+import {decidePaymentReconciliation, planPaymentRefund} from "./paymentOperations.js";
+import {advanceFixedWindowRateLimit} from "./requestRateLimit.js";
+import {parseCspReportRequestBody, sanitizeCspReportPayload} from "./cspReport.js";
+import {
+  isNonActionableInjectedBridgeError,
+  sanitizeClientErrorPayload,
+} from "./clientError.js";
+import {toAdminClientErrorDiagnostic, toAdminCspDiagnostic} from "./adminDiagnostics.js";
+import {
+  OPERATIONAL_EVENT_CODES,
+  paymentOperationalEvent,
+  summarizeOpenPaymentRecords,
+} from "./operationalMonitoring.js";
+import {
+  hashGuestbookPassword,
+  isValidGuestbookPassword,
+  normalizeGuestbookText,
+} from "./guestbookSubmission.js";
 import {
   BETA_LIFETIME_PREMIUM_GRANT,
   BETA_SHARED_FILE_OWNER_DOWNLOADS_PER_DAY,
@@ -91,6 +110,16 @@ const betaCallableOptions = {
   region: "asia-northeast3" as const,
   memory: "256MiB" as const,
   timeoutSeconds: 30,
+};
+
+// Set ENFORCE_APP_CHECK=true only after the web key is registered and valid
+// App Check traffic has been observed. Keeping this deployment switch here
+// avoids breaking every public callable during the rollout window.
+const publicCallableOptions = {
+  region: "asia-northeast3" as const,
+  memory: "256MiB" as const,
+  timeoutSeconds: 20,
+  enforceAppCheck: process.env.ENFORCE_APP_CHECK === "true",
 };
 
 const betaLifetimePremiumData = () => ({
@@ -241,6 +270,68 @@ const setPublicPostCors = (request: Request, response: Response) => {
   return true;
 };
 
+interface PublicRateLimitOptions {
+  scope: string;
+  subject: string;
+  maxRequests: number;
+  windowMs: number;
+}
+
+const enforcePublicRateLimit = async ({
+  scope,
+  subject,
+  maxRequests,
+  windowMs,
+}: PublicRateLimitOptions) => {
+  const documentId = createHash("sha256").update(`${scope}:${subject}`).digest("hex");
+  const rateLimitRef = db.collection("publicRequestRateLimits").doc(documentId);
+  return db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(rateLimitRef);
+    const storedStart = snapshot.data()?.windowStartedAt;
+    const decision = advanceFixedWindowRateLimit({
+      nowMs: Date.now(),
+      windowMs,
+      maxRequests,
+      windowStartedAtMs: storedStart instanceof Timestamp ? storedStart.toMillis() : 0,
+      count: Number(snapshot.data()?.count || 0),
+    });
+    if (!decision.allowed) return decision;
+    transaction.set(rateLimitRef, {
+      scope,
+      count: decision.count,
+      windowStartedAt: Timestamp.fromMillis(decision.windowStartedAtMs),
+      expiresAt: Timestamp.fromMillis(decision.windowStartedAtMs + windowMs * 2),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return decision;
+  });
+};
+
+const requestIpAddress = (request: Request) => cleanString(request.ip || "unknown", 96);
+
+const allowHttpRequestWithinLimit = async (
+  request: Request,
+  response: Response,
+  options: Omit<PublicRateLimitOptions, "subject"> & {subjectSuffix: string},
+) => {
+  try {
+    const decision = await enforcePublicRateLimit({
+      scope: options.scope,
+      subject: `${requestIpAddress(request)}:${options.subjectSuffix}`,
+      maxRequests: options.maxRequests,
+      windowMs: options.windowMs,
+    });
+    if (decision.allowed) return true;
+    response.set("Retry-After", String(decision.retryAfterSeconds));
+    response.status(429).json({message: "요청이 너무 많습니다. 잠시 후 다시 시도해주세요."});
+    return false;
+  } catch (error) {
+    logger.error("Public request rate limit check failed", {scope: options.scope, error});
+    response.status(503).json({message: "요청을 확인하지 못했습니다. 잠시 후 다시 시도해주세요."});
+    return false;
+  }
+};
+
 const findPublicLink = (links: unknown, linkId: string): PublicSalesLink | null => {
   if (!Array.isArray(links)) return null;
   for (const candidate of links) {
@@ -339,7 +430,7 @@ const instagramEntitlementsForUid = async (uid: string) => {
 };
 
 export const submitCustomerData = onCall(
-  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20},
+  publicCallableOptions,
   async (request) => {
     const ownerUid = cleanString(request.data?.ownerUid, 128);
     const blockId = cleanString(request.data?.data?.blockId, 128);
@@ -348,6 +439,15 @@ export const submitCustomerData = onCall(
     const name = cleanString(request.data?.data?.name, 100);
     if (!/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) || !blockId || (!email && !phone && !name)) {
       throw new HttpsError("invalid-argument", "제출할 고객 정보를 확인해주세요.");
+    }
+    const rateLimit = await enforcePublicRateLimit({
+      scope: "customer-data-submit",
+      subject: `${cleanString(request.rawRequest.ip || "unknown", 96)}:${ownerUid}`,
+      maxRequests: 20,
+      windowMs: 60 * 60 * 1000,
+    });
+    if (!rateLimit.allowed) {
+      throw new HttpsError("resource-exhausted", "제출 요청이 너무 많습니다. 잠시 후 다시 시도해주세요.");
     }
     const userSnapshot = await db.collection("users").doc(ownerUid).get();
     if (!userSnapshot.exists || !hasCustomerFormBlock(userSnapshot.data(), blockId)) {
@@ -381,6 +481,296 @@ export const submitCustomerData = onCall(
       });
     });
     return {submitted: true};
+  },
+);
+
+export const submitAnonymousMessage = onCall(
+  publicCallableOptions,
+  async (request) => {
+    const ownerUid = cleanString(request.data?.ownerUid, 128);
+    const blockId = cleanString(request.data?.blockId, 128);
+    const targetUsername = cleanString(request.data?.targetUsername, 30).toLowerCase();
+    const content = cleanString(request.data?.content, 1000);
+    if (
+      !/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) ||
+      !blockId ||
+      !/^[a-z0-9._-]{3,30}$/.test(targetUsername) ||
+      !content
+    ) {
+      throw new HttpsError("invalid-argument", "메시지 내용을 확인해주세요.");
+    }
+
+    const rateLimit = await enforcePublicRateLimit({
+      scope: "anonymous-message-submit",
+      subject: `${cleanString(request.rawRequest.ip || "unknown", 96)}:${ownerUid}`,
+      maxRequests: 5,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (!rateLimit.allowed) {
+      throw new HttpsError("resource-exhausted", "메시지를 너무 자주 보냈습니다. 잠시 후 다시 시도해주세요.");
+    }
+
+    const usernameSnapshot = await db.collection("usernames").doc(targetUsername).get();
+    if (!usernameSnapshot.exists || usernameSnapshot.data()?.uid !== ownerUid) {
+      throw new HttpsError("not-found", "익명 메시지 페이지를 찾을 수 없습니다.");
+    }
+    const publicProfileId = cleanString(usernameSnapshot.data()?.publicProfileId || ownerUid, 256);
+    const publicProfileSnapshot = await db.collection("publicProfiles").doc(publicProfileId).get();
+    const messageBlock = findPublicLink(publicProfileSnapshot.data()?.customLinks, blockId);
+    if (
+      !publicProfileSnapshot.exists ||
+      publicProfileSnapshot.data()?.planPaused === true ||
+      messageBlock?.type !== "anonymous_message" ||
+      messageBlock.isVisible === false
+    ) {
+      throw new HttpsError("not-found", "사용할 수 있는 익명 메시지 블록이 아닙니다.");
+    }
+
+    await db.collection("users").doc(ownerUid).collection("anonymous_messages").add({
+      blockId,
+      targetUsername,
+      content,
+      isRead: false,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    return {submitted: true};
+  },
+);
+
+export const recordPublicAnalytics = onCall(
+  publicCallableOptions,
+  async (request) => {
+    const ownerUid = cleanString(request.data?.ownerUid, 128);
+    const eventType = request.data?.eventType === "click" ? "click" :
+      request.data?.eventType === "view" ? "view" : "";
+    const linkId = cleanString(request.data?.linkId, 128);
+    if (
+      !/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) ||
+      !eventType ||
+      (eventType === "click" && !linkId)
+    ) {
+      throw new HttpsError("invalid-argument", "분석 이벤트를 확인해주세요.");
+    }
+
+    const rateLimit = await enforcePublicRateLimit({
+      scope: "public-analytics",
+      subject: `${cleanString(request.rawRequest.ip || "unknown", 96)}:${ownerUid}`,
+      maxRequests: 120,
+      windowMs: 60 * 60 * 1000,
+    });
+    if (!rateLimit.allowed) {
+      throw new HttpsError("resource-exhausted", "분석 요청이 너무 많습니다.");
+    }
+
+    const profileSnapshot = await db.collection("publicProfiles")
+      .where("ownerUid", "==", ownerUid)
+      .get();
+    // Older profiles and brand-new profiles can legitimately omit planPaused
+    // until the visibility trigger stamps it. Only an explicit `true` means
+    // the profile is unavailable; querying for `false` excluded both cases and
+    // silently dropped their analytics events.
+    const activeProfiles = profileSnapshot.docs.filter((profile) =>
+      profile.data()?.planPaused !== true,
+    );
+    if (activeProfiles.length === 0) {
+      throw new HttpsError("not-found", "공개 프로필을 찾을 수 없습니다.");
+    }
+    if (eventType === "click") {
+      const hasLink = activeProfiles.some((profile) =>
+        Boolean(findPublicLink(profile.data().customLinks, linkId)),
+      );
+      if (!hasLink) throw new HttpsError("not-found", "분석할 링크를 찾을 수 없습니다.");
+    }
+
+    const date = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Seoul",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+    const batch = db.batch();
+    const dailyRef = db.collection("analytics").doc(ownerUid).collection("daily").doc(date);
+    if (eventType === "view") {
+      batch.set(db.collection("analytics").doc(ownerUid), {
+        pageViews: FieldValue.increment(1),
+      }, {merge: true});
+      batch.set(dailyRef, {
+        date,
+        views: FieldValue.increment(1),
+        clicks: FieldValue.increment(0),
+      }, {merge: true});
+    } else {
+      batch.set(db.collection("analytics").doc(ownerUid).collection("links").doc(linkId), {
+        linkId,
+        clicks: FieldValue.increment(1),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      batch.set(dailyRef, {
+        date,
+        views: FieldValue.increment(0),
+        clicks: FieldValue.increment(1),
+        linkClicks: {[linkId]: FieldValue.increment(1)},
+      }, {merge: true});
+    }
+    await batch.commit();
+    return {recorded: true};
+  },
+);
+
+export const submitGuestbookEntry = onCall(
+  publicCallableOptions,
+  async (request) => {
+    const targetUsername = normalizeGuestbookText(request.data?.targetUsername, 30).toLowerCase();
+    const authorName = normalizeGuestbookText(request.data?.authorName, 50) || "익명";
+    const content = normalizeGuestbookText(request.data?.content, 1000);
+    const password = typeof request.data?.editPassword === "string" ?
+      request.data.editPassword.slice(0, 129) : "";
+    const authorUid = request.auth?.uid || null;
+    if (!/^[a-z0-9._-]{3,30}$/.test(targetUsername) || !content) {
+      throw new HttpsError("invalid-argument", "방명록 내용을 확인해주세요.");
+    }
+    if (!authorUid && !isValidGuestbookPassword(password)) {
+      throw new HttpsError("invalid-argument", "편집 비밀번호는 4자 이상 입력해주세요.");
+    }
+
+    const rateLimit = await enforcePublicRateLimit({
+      scope: "guestbook-entry-submit",
+      subject: `${cleanString(request.rawRequest.ip || "unknown", 96)}:${targetUsername}`,
+      maxRequests: 5,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (!rateLimit.allowed) {
+      throw new HttpsError("resource-exhausted", "방명록을 너무 자주 작성했습니다. 잠시 후 다시 시도해주세요.");
+    }
+
+    const usernameSnapshot = await db.collection("usernames").doc(targetUsername).get();
+    const targetOwnerUid = cleanString(usernameSnapshot.data()?.uid, 128);
+    const publicProfileId = cleanString(usernameSnapshot.data()?.publicProfileId || targetOwnerUid, 256);
+    const publicProfileSnapshot = publicProfileId ?
+      await db.collection("publicProfiles").doc(publicProfileId).get() : null;
+    if (
+      !usernameSnapshot.exists ||
+      !targetOwnerUid ||
+      !publicProfileSnapshot?.exists ||
+      publicProfileSnapshot.data()?.planPaused === true
+    ) {
+      throw new HttpsError("not-found", "방명록을 찾을 수 없습니다.");
+    }
+
+    const tokenName = normalizeGuestbookText(request.auth?.token.name, 50) ||
+      normalizeGuestbookText(request.auth?.token.email, 200).split("@")[0];
+    const ownerProfileName = normalizeGuestbookText(publicProfileSnapshot.data()?.profile?.name, 50);
+    const resolvedAuthorName = authorUid ?
+      (authorUid === targetOwnerUid ? ownerProfileName : tokenName) || "로그인 사용자" :
+      authorName;
+
+    const entryRef = db.collection("guestbooks").doc();
+    const batch = db.batch();
+    batch.set(entryRef, {
+      targetUsername,
+      targetOwnerUid,
+      authorName: resolvedAuthorName,
+      authorUid,
+      content,
+      isSecret: request.data?.isSecret === true,
+      likes: 0,
+      isHidden: false,
+      hasEditPassword: !authorUid,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    if (!authorUid) {
+      batch.set(db.collection("guestbookSecrets").doc(entryRef.id), {
+        targetUsername,
+        passwordHash: hashGuestbookPassword(entryRef.id, password),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return {id: entryRef.id};
+  },
+);
+
+export const submitGuestbookReply = onCall(
+  publicCallableOptions,
+  async (request) => {
+    const entryId = normalizeGuestbookText(request.data?.entryId, 128);
+    const targetUsername = normalizeGuestbookText(request.data?.targetUsername, 30).toLowerCase();
+    const authorName = normalizeGuestbookText(request.data?.authorName, 50) || "익명";
+    const content = normalizeGuestbookText(request.data?.content, 1000);
+    const password = typeof request.data?.editPassword === "string" ?
+      request.data.editPassword.slice(0, 129) : "";
+    const authorUid = request.auth?.uid || null;
+    if (!entryId || !/^[a-z0-9._-]{3,30}$/.test(targetUsername) || !content) {
+      throw new HttpsError("invalid-argument", "답글 내용을 확인해주세요.");
+    }
+    if (!authorUid && !isValidGuestbookPassword(password)) {
+      throw new HttpsError("invalid-argument", "편집 비밀번호는 4자 이상 입력해주세요.");
+    }
+
+    const rateLimit = await enforcePublicRateLimit({
+      scope: "guestbook-reply-submit",
+      subject: `${cleanString(request.rawRequest.ip || "unknown", 96)}:${targetUsername}`,
+      maxRequests: 10,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (!rateLimit.allowed) {
+      throw new HttpsError("resource-exhausted", "답글을 너무 자주 작성했습니다. 잠시 후 다시 시도해주세요.");
+    }
+
+    const [usernameSnapshot, entrySnapshot] = await Promise.all([
+      db.collection("usernames").doc(targetUsername).get(),
+      db.collection("guestbooks").doc(entryId).get(),
+    ]);
+    const targetOwnerUid = cleanString(usernameSnapshot.data()?.uid, 128);
+    const publicProfileId = cleanString(usernameSnapshot.data()?.publicProfileId || targetOwnerUid, 256);
+    const publicProfileSnapshot = publicProfileId ?
+      await db.collection("publicProfiles").doc(publicProfileId).get() : null;
+    if (
+      !usernameSnapshot.exists ||
+      !targetOwnerUid ||
+      !publicProfileSnapshot?.exists ||
+      publicProfileSnapshot.data()?.planPaused === true ||
+      !entrySnapshot.exists ||
+      entrySnapshot.data()?.targetUsername !== targetUsername ||
+      entrySnapshot.data()?.targetOwnerUid !== targetOwnerUid ||
+      entrySnapshot.data()?.isHidden === true
+    ) {
+      throw new HttpsError("not-found", "답글을 작성할 방명록을 찾을 수 없습니다.");
+    }
+
+
+    const tokenName = normalizeGuestbookText(request.auth?.token.name, 50) ||
+      normalizeGuestbookText(request.auth?.token.email, 200).split("@")[0];
+    const ownerProfileName = normalizeGuestbookText(publicProfileSnapshot.data()?.profile?.name, 50);
+    const resolvedAuthorName = authorUid ?
+      (authorUid === targetOwnerUid ? ownerProfileName : tokenName) || "로그인 사용자" :
+      authorName;
+    const ownerPhotoUrl = normalizeGuestbookText(publicProfileSnapshot.data()?.profile?.avatarUrl, 2000);
+    const tokenPhotoUrl = normalizeGuestbookText(request.auth?.token.picture, 2000);
+    const resolvedPhotoUrl = authorUid ?
+      (authorUid === targetOwnerUid ? ownerPhotoUrl : tokenPhotoUrl) || null : null;
+
+    const replyRef = db.collection("guestbookReplies").doc();
+    const batch = db.batch();
+    batch.set(replyRef, {
+      entryId,
+      targetUsername,
+      authorUid,
+      authorPhotoUrl: resolvedPhotoUrl,
+      authorName: resolvedAuthorName,
+      content,
+      hasEditPassword: !authorUid,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    if (!authorUid) {
+      batch.set(db.collection("guestbookReplySecrets").doc(replyRef.id), {
+        targetUsername,
+        passwordHash: hashGuestbookPassword(replyRef.id, password),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return {id: replyRef.id};
   },
 );
 
@@ -940,6 +1330,183 @@ const createDigitalDownload = async (
 const cleanString = (value: unknown, maxLength: number) =>
   typeof value === "string" ? value.trim().slice(0, maxLength) : "";
 
+const cspDocumentHosts = new Set([
+  "linkzip.kr",
+  "www.linkzip.kr",
+  "profilelinks-d81ec.web.app",
+  "profilelinks-d81ec.firebaseapp.com",
+]);
+
+const parseCspRequestBody = (request: Request): unknown => {
+  if (request.rawBody.length > 32 * 1024) throw new Error("payload-too-large");
+  return parseCspReportRequestBody(request.body, request.rawBody);
+};
+
+export const reportCspViolation = onRequest(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 10,
+    cors: false,
+  },
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+    if (request.method !== "POST") {
+      response.set("Allow", "POST").status(405).send("");
+      return;
+    }
+    const contentType = (request.get("content-type") || "").split(";", 1)[0].toLowerCase();
+    if (!["application/csp-report", "application/reports+json", "application/json"].includes(contentType)) {
+      response.status(415).send("");
+      return;
+    }
+
+    let payload: unknown;
+    try {
+      payload = parseCspRequestBody(request);
+    } catch (error) {
+      response.status(error instanceof Error && error.message === "payload-too-large" ? 413 : 400).send("");
+      return;
+    }
+
+    const reports = sanitizeCspReportPayload(payload, cspDocumentHosts);
+    if (reports.length === 0) {
+      response.status(204).send("");
+      return;
+    }
+
+    try {
+      const rateLimit = await enforcePublicRateLimit({
+        scope: "csp-violation-report",
+        subject: requestIpAddress(request),
+        maxRequests: 120,
+        windowMs: 10 * 60 * 1000,
+      });
+      // Dropping excess reports with 204 avoids browser retry storms and does
+      // not expose whether a particular document URL was accepted.
+      if (!rateLimit.allowed) {
+        response.status(204).send("");
+        return;
+      }
+
+      const day = new Date().toISOString().slice(0, 10);
+      const grouped = new Map<string, {report: typeof reports[number]; count: number}>();
+      for (const report of reports) {
+        const signature = JSON.stringify([
+          day,
+          report.documentUrl,
+          report.blockedUrl,
+          report.effectiveDirective,
+          report.sourceFile,
+          report.lineNumber,
+          report.columnNumber,
+        ]);
+        const documentId = `${day}-${createHash("sha256").update(signature).digest("hex").slice(0, 32)}`;
+        const current = grouped.get(documentId);
+        grouped.set(documentId, {report, count: (current?.count || 0) + 1});
+      }
+      await Promise.all([...grouped].map(([documentId, {report, count}]) =>
+        db.collection("cspViolationReports").doc(documentId).set({
+          ...report,
+          day,
+          count: FieldValue.increment(count),
+          lastSeenAt: FieldValue.serverTimestamp(),
+          expiresAt: Timestamp.fromMillis(Date.now() + 35 * 24 * 60 * 60 * 1000),
+        }, {merge: true}),
+      ));
+      response.status(204).send("");
+    } catch (error) {
+      logger.error("CSP violation report collection failed", {error});
+      response.status(503).send("");
+    }
+  },
+);
+
+const clientErrorOrigins = new Set([
+  "https://linkzip.kr",
+  "https://www.linkzip.kr",
+  "https://profilelinks-d81ec.web.app",
+  "https://profilelinks-d81ec.firebaseapp.com",
+]);
+
+export const reportClientError = onRequest(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 10,
+    cors: false,
+  },
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+    if (request.method !== "POST") {
+      response.set("Allow", "POST").status(405).send("");
+      return;
+    }
+    const origin = request.get("origin") || "";
+    if (!clientErrorOrigins.has(origin)) {
+      response.status(403).send("");
+      return;
+    }
+    if (request.rawBody.length > 16 * 1024) {
+      response.status(413).send("");
+      return;
+    }
+    const contentType = (request.get("content-type") || "").split(";", 1)[0].toLowerCase();
+    if (contentType !== "application/json") {
+      response.status(415).send("");
+      return;
+    }
+    const report = sanitizeClientErrorPayload(request.body);
+    if (!report) {
+      response.status(204).send("");
+      return;
+    }
+
+    try {
+      const rateLimit = await enforcePublicRateLimit({
+        scope: "client-error-report",
+        subject: requestIpAddress(request),
+        maxRequests: 30,
+        windowMs: 10 * 60 * 1000,
+      });
+      if (!rateLimit.allowed) {
+        response.status(204).send("");
+        return;
+      }
+      const day = new Date().toISOString().slice(0, 10);
+      const fingerprint = JSON.stringify([
+        day,
+        report.release,
+        report.kind,
+        report.name,
+        report.message,
+        report.route,
+      ]);
+      const signature = createHash("sha256").update(fingerprint).digest("hex").slice(0, 32);
+      await db.collection("clientErrorReports").doc(`${day}-${signature}`).set({
+        ...report,
+        day,
+        signature,
+        count: FieldValue.increment(1),
+        lastSeenAt: FieldValue.serverTimestamp(),
+        expiresAt: Timestamp.fromMillis(Date.now() + 35 * 24 * 60 * 60 * 1000),
+      }, {merge: true});
+      // A structured error log can drive Cloud Monitoring alerts without
+      // placing the sanitized message or stack in log storage.
+      logger.error("Client application error reported", {
+        signature,
+        kind: report.kind,
+        route: report.route,
+        release: report.release,
+      });
+      response.status(204).send("");
+    } catch (error) {
+      logger.error("Client error report collection failed", {error});
+      response.status(503).send("");
+    }
+  },
+);
+
 const seoulDayKey = (date = new Date()) => new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Seoul",
   year: "numeric",
@@ -1190,7 +1757,11 @@ export const confirmTossMembershipPayment = onRequest(
         if (orderData.status === "PAID") return;
         if (orderData.status !== "READY" && orderData.status !== "CONFIRMING") throw new Error("ORDER_INVALID_STATUS");
         if (orderData.status === "READY") {
-          transaction.update(orderRef, {status: "CONFIRMING", confirmingAt: FieldValue.serverTimestamp()});
+          transaction.update(orderRef, {
+            status: "CONFIRMING",
+            pendingPaymentKey: paymentKey,
+            confirmingAt: FieldValue.serverTimestamp(),
+          });
         }
       });
     } catch (error) {
@@ -1235,16 +1806,22 @@ export const confirmTossMembershipPayment = onRequest(
         body: JSON.stringify({paymentKey, orderId, amount: orderData.amount}),
       });
     } catch (error) {
-      await orderRef.update({status: "READY", lastErrorAt: FieldValue.serverTimestamp()});
-      logger.error("Toss membership confirmation network error", {orderId, error});
-      response.status(502).json({message: "결제 승인 서버에 연결하지 못했습니다. 잠시 후 다시 시도해주세요."});
+      await orderRef.update({
+        lastErrorAt: FieldValue.serverTimestamp(),
+      });
+      logger.error("Toss membership confirmation network error", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentConfirmationNetworkError,
+        {orderNumber: orderId, paymentKind: "membership", error},
+      ));
+      response.status(502).json({message: "결제 승인 결과를 확인 중입니다. 잠시 후 주문 상태에 자동 반영됩니다."});
       return;
     }
 
     const tossResult = await tossResponse.json() as Record<string, unknown>;
     if (!tossResponse.ok) {
+      const retryable = tossResponse.status >= 500;
       await orderRef.update({
-        status: "READY",
+        ...(retryable ? {} : {status: "READY", pendingPaymentKey: FieldValue.delete()}),
         lastErrorCode: typeof tossResult.code === "string" ? tossResult.code : "UNKNOWN",
         lastErrorAt: FieldValue.serverTimestamp(),
       });
@@ -1254,7 +1831,10 @@ export const confirmTossMembershipPayment = onRequest(
       return;
     }
     if (tossResult.orderId !== orderId || tossResult.totalAmount !== orderData.amount) {
-      logger.error("Toss membership response did not match the order", {orderId});
+      logger.error("Toss membership response did not match the order", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentConfirmationMismatch,
+        {orderNumber: orderId, paymentKind: "membership"},
+      ));
       response.status(502).json({message: "결제 승인 결과를 확인하지 못했습니다. 고객센터에 문의해주세요."});
       return;
     }
@@ -1267,6 +1847,7 @@ export const confirmTossMembershipPayment = onRequest(
       transaction.update(orderRef, {
         status: "PAID",
         paymentKey,
+        pendingPaymentKey: FieldValue.delete(),
         paymentMethod,
         approvedAt,
         periodStartedAt: Timestamp.fromDate(periodStartedAt),
@@ -1302,6 +1883,7 @@ export const createTossSalesOrder = onRequest(
     memory: "256MiB",
     timeoutSeconds: 20,
     invoker: "public",
+    secrets: [tossSecretKey],
   },
   async (request, response) => {
     if (!setPublicPostCors(request, response)) return;
@@ -1329,6 +1911,12 @@ export const createTossSalesOrder = onRequest(
       response.status(400).json({message: "구매자 이름과 휴대폰 번호를 확인해주세요."});
       return;
     }
+    if (!await allowHttpRequestWithinLimit(request, response, {
+      scope: "sales-order-create",
+      subjectSuffix: ownerUid,
+      maxRequests: 20,
+      windowMs: 60 * 60 * 1000,
+    })) return;
 
     const usernameSnapshot = await db.collection("usernames").doc(targetUsername).get();
     const usernameData = usernameSnapshot.data();
@@ -1423,8 +2011,14 @@ export const createTossSalesOrder = onRequest(
     const privateUserSnapshot = await db.collection("users").doc(ownerUid).get();
     if (paymentProvider === "toss") {
       const paymentSettings = await db.collection("platformSettings").doc("payment").get();
-      if (paymentSettings.data()?.marketplaceSellerSettlementEnabled !== true) {
-        response.status(503).json({message: "판매자별 정산 계약을 준비 중입니다. 현재는 판매자 계좌이체 또는 외부 구매 링크를 이용해주세요."});
+      const marketplaceSettlementEnabled = paymentSettings.data()?.marketplaceSellerSettlementEnabled === true;
+      const canCreateTossOrder = canCreateMarketplaceTossOrder({
+        origin: request.get("origin") || "",
+        marketplaceSettlementEnabled,
+        tossSecretKey: tossSecretKey.value(),
+      });
+      if (!canCreateTossOrder) {
+        response.status(503).json({message: "운영 스토어의 토스 결제는 판매자 정산 계약 확인 후 열립니다. 로컬에서는 서로 짝이 맞는 토스 테스트 키로 결제 테스트를 진행해주세요."});
         return;
       }
     }
@@ -1575,6 +2169,12 @@ export const createTossDonationOrder = onRequest(
       response.status(400).json({message: "입금 확인 알림을 받을 휴대폰 번호를 입력해주세요."});
       return;
     }
+    if (!await allowHttpRequestWithinLimit(request, response, {
+      scope: "donation-order-create",
+      subjectSuffix: ownerUid,
+      maxRequests: 20,
+      windowMs: 60 * 60 * 1000,
+    })) return;
 
     const usernameSnapshot = await db.collection("usernames").doc(targetUsername).get();
     const usernameData = usernameSnapshot.data();
@@ -1689,7 +2289,11 @@ export const confirmTossSalesPayment = onRequest(
         }
         if (orderData.amount !== returnedAmount) throw new Error("AMOUNT_MISMATCH");
         if (orderData.status === "READY") {
-          transaction.update(orderRef, {status: "CONFIRMING", confirmingAt: FieldValue.serverTimestamp()});
+          transaction.update(orderRef, {
+            status: "CONFIRMING",
+            pendingPaymentKey: paymentKey,
+            confirmingAt: FieldValue.serverTimestamp(),
+          });
         }
       });
     } catch (error) {
@@ -1734,16 +2338,22 @@ export const confirmTossSalesPayment = onRequest(
         body: JSON.stringify({paymentKey, orderId, amount: orderData.amount}),
       });
     } catch (error) {
-      await orderRef.update({status: "READY", lastErrorAt: FieldValue.serverTimestamp()});
-      logger.error("Toss payment confirmation network error", {orderId, error});
-      response.status(502).json({message: "결제 승인 서버에 연결하지 못했습니다. 잠시 후 다시 시도해주세요."});
+      await orderRef.update({
+        lastErrorAt: FieldValue.serverTimestamp(),
+      });
+      logger.error("Toss payment confirmation network error", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentConfirmationNetworkError,
+        {orderNumber: orderId, paymentKind: orderData.kind || "sales", error},
+      ));
+      response.status(502).json({message: "결제 승인 결과를 확인 중입니다. 잠시 후 주문 상태에 자동 반영됩니다."});
       return;
     }
 
     const tossResult = await tossResponse.json() as Record<string, unknown>;
     if (!tossResponse.ok) {
+      const retryable = tossResponse.status >= 500;
       await orderRef.update({
-        status: "READY",
+        ...(retryable ? {} : {status: "READY", pendingPaymentKey: FieldValue.delete()}),
         lastErrorCode: typeof tossResult.code === "string" ? tossResult.code : "UNKNOWN",
         lastErrorAt: FieldValue.serverTimestamp(),
       });
@@ -1754,7 +2364,10 @@ export const confirmTossSalesPayment = onRequest(
     }
 
     if (tossResult.orderId !== orderId || tossResult.totalAmount !== orderData.amount) {
-      logger.error("Toss payment response did not match the stored order", {orderId});
+      logger.error("Toss payment response did not match the stored order", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentConfirmationMismatch,
+        {orderNumber: orderId, paymentKind: orderData.kind || "sales"},
+      ));
       response.status(502).json({message: "결제 승인 결과를 확인하지 못했습니다. 고객센터에 문의해주세요."});
       return;
     }
@@ -1784,6 +2397,7 @@ export const confirmTossSalesPayment = onRequest(
         transaction.update(orderRef, {
           status: "PAID",
           paymentKey,
+          pendingPaymentKey: FieldValue.delete(),
           paymentMethod,
           approvedAt,
           paidAt: FieldValue.serverTimestamp(),
@@ -1806,6 +2420,7 @@ export const confirmTossSalesPayment = onRequest(
         transaction.update(orderRef, {
           status: "PAID",
           paymentKey,
+          pendingPaymentKey: FieldValue.delete(),
           paymentMethod,
           approvedAt,
           paidAt: FieldValue.serverTimestamp(),
@@ -1831,6 +2446,227 @@ export const confirmTossSalesPayment = onRequest(
       approvedAt,
       targetUsername: orderData.targetUsername,
       ...await createDigitalDownload({...orderData, status: "PAID"}, orderRef, orderId),
+    });
+  },
+);
+
+const recordPaymentIncident = async (
+  kind: string,
+  orderNumber: string,
+  details: Record<string, unknown>,
+) => {
+  const incidentId = `${orderNumber}-${kind}-${Date.now()}`.replace(/[^A-Za-z0-9_-]/g, "-");
+  await db.collection("paymentIncidents").doc(incidentId).set({
+    kind,
+    orderNumber,
+    status: "open",
+    details,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+};
+
+export const refundTossPayment = onRequest(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    invoker: "public",
+    secrets: [tossSecretKey],
+  },
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let caller: Awaited<ReturnType<typeof requireAuthenticatedUser>>;
+    try {
+      caller = await requireAuthenticatedUser(request);
+    } catch {
+      response.status(401).json({message: "로그인이 필요합니다."});
+      return;
+    }
+
+    const orderNumber = cleanString(request.body?.orderNumber, 64).toUpperCase();
+    const cancelReason = cleanString(request.body?.reason, 200) || "고객 요청 환불";
+    const requestedAmount = request.body?.amount === undefined || request.body?.amount === null || request.body?.amount === ""
+      ? undefined
+      : Number(request.body.amount);
+    if (!/^(?:LZ|DN|MB)-\d{8}-[A-F0-9]{10}$/.test(orderNumber)) {
+      response.status(400).json({message: "주문번호를 확인해주세요."});
+      return;
+    }
+
+    const orderRef = db.collection("tossPaymentOrders").doc(orderNumber);
+    const requestId = randomUUID();
+    let paymentKey = "";
+    let previousStatus = "";
+    let refundPlan: ReturnType<typeof planPaymentRefund> | null = null;
+    try {
+      await db.runTransaction(async (transaction) => {
+        const snapshot = await transaction.get(orderRef);
+        const data = snapshot.data();
+        if (!snapshot.exists || !data) throw new Error("ORDER_NOT_FOUND");
+        const canManage = data.kind === "membership"
+          ? isSiteAdmin(caller as unknown as Record<string, unknown>)
+          : data.ownerUid === caller.uid;
+        if (!canManage) throw new Error("FORBIDDEN");
+        if (data.paymentProvider !== "toss" || typeof data.paymentKey !== "string" || !data.paymentKey) {
+          throw new Error("NOT_TOSS_PAYMENT");
+        }
+        if (data.status !== "PAID" && data.status !== "PARTIALLY_REFUNDED") {
+          throw new Error(data.status === "REFUNDING" ? "REFUND_IN_PROGRESS" : "INVALID_STATUS");
+        }
+        refundPlan = planPaymentRefund({
+          paidAmount: data.amount,
+          refundedAmount: data.refundedAmount,
+          requestedAmount,
+        });
+        paymentKey = data.paymentKey;
+        previousStatus = data.status;
+        transaction.update(orderRef, {
+          status: "REFUNDING",
+          refundRequest: {
+            id: requestId,
+            amount: refundPlan.refundAmount,
+            reason: cancelReason,
+            requestedBy: caller.uid,
+            requestedAt: Timestamp.now(),
+            previousStatus,
+          },
+        });
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      const messages: Record<string, string> = {
+        ORDER_NOT_FOUND: "결제 주문을 찾을 수 없습니다.",
+        FORBIDDEN: "이 결제를 환불할 권한이 없습니다.",
+        NOT_TOSS_PAYMENT: "토스 결제 주문만 이 기능으로 환불할 수 있습니다.",
+        REFUND_IN_PROGRESS: "이미 환불 처리가 진행 중입니다.",
+        INVALID_STATUS: "환불할 수 없는 결제 상태입니다.",
+        INVALID_PAID_AMOUNT: "결제 금액 정보가 올바르지 않습니다.",
+        INVALID_REFUNDED_AMOUNT: "기존 환불 금액 정보가 올바르지 않습니다.",
+        INVALID_REFUND_AMOUNT: "환불 금액은 1원 이상의 정수여야 합니다.",
+        REFUND_EXCEEDS_REMAINING: "남은 결제 금액보다 많이 환불할 수 없습니다.",
+      };
+      response.status(code === "FORBIDDEN" ? 403 : code === "REFUND_IN_PROGRESS" ? 409 : 400)
+        .json({message: messages[code] || "환불 요청을 확인하지 못했습니다."});
+      return;
+    }
+
+    if (!refundPlan) {
+      response.status(500).json({message: "환불 금액을 계산하지 못했습니다."});
+      return;
+    }
+    const resolvedRefundPlan = refundPlan as ReturnType<typeof planPaymentRefund>;
+    const authorization = Buffer.from(`${tossSecretKey.value()}:`, "utf8").toString("base64");
+    let tossResponse: globalThis.Response;
+    let tossResult: Record<string, unknown> = {};
+    try {
+      tossResponse = await fetch(`https://api.tosspayments.com/v1/payments/${encodeURIComponent(paymentKey)}/cancel`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${authorization}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": requestId,
+        },
+        body: JSON.stringify({
+          cancelReason,
+          ...(!resolvedRefundPlan.isFullRefund ? {cancelAmount: resolvedRefundPlan.refundAmount} : {}),
+        }),
+      });
+      tossResult = await tossResponse.json().catch(() => ({})) as Record<string, unknown>;
+    } catch (error) {
+      await orderRef.update({
+        lastRefundErrorCode: "NETWORK_ERROR",
+        lastRefundErrorAt: FieldValue.serverTimestamp(),
+      });
+      await recordPaymentIncident("refund-network-error", orderNumber, {requestId});
+      logger.error("Toss refund network error", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentRefundNetworkError,
+        {orderNumber, requestId, error},
+      ));
+      response.status(502).json({message: "환불 결과를 확인 중입니다. 중복 요청하지 말고 잠시 후 주문 상태를 확인해주세요."});
+      return;
+    }
+
+    if (!tossResponse.ok) {
+      const errorCode = cleanString(tossResult.code, 100) || "UNKNOWN";
+      const retryable = tossResponse.status >= 500;
+      await orderRef.update({
+        ...(retryable ? {} : {status: previousStatus, refundRequest: FieldValue.delete()}),
+        lastRefundErrorCode: errorCode,
+        lastRefundErrorAt: FieldValue.serverTimestamp(),
+      });
+      await recordPaymentIncident("refund-api-error", orderNumber, {requestId, errorCode, httpStatus: tossResponse.status});
+      logger.error("Toss refund provider error", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentRefundProviderError,
+        {orderNumber, requestId, errorCode, httpStatus: tossResponse.status, retryable},
+      ));
+      response.status(tossResponse.status >= 500 ? 502 : 400).json({
+        message: cleanString(tossResult.message, 200) || "환불을 완료하지 못했습니다.",
+      });
+      return;
+    }
+
+    const ownerUid = cleanString(tossResult.orderId, 64) === orderNumber
+      ? cleanString((await orderRef.get()).data()?.ownerUid, 128)
+      : "";
+    if (!ownerUid) {
+      await recordPaymentIncident("refund-response-mismatch", orderNumber, {
+        requestId,
+        providerOrderId: cleanString(tossResult.orderId, 64),
+      });
+      logger.error("Toss refund response did not match stored order", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentRefundMismatch,
+        {orderNumber, requestId},
+      ));
+      response.status(502).json({message: "환불은 접수됐지만 결과 대사가 필요합니다. 고객센터에서 확인해주세요."});
+      return;
+    }
+
+    await db.runTransaction(async (transaction) => {
+      const current = await transaction.get(orderRef);
+      const data = current.data();
+      if (data?.refundRequest?.id !== requestId) throw new Error("REFUND_REQUEST_CHANGED");
+      transaction.update(orderRef, {
+        status: resolvedRefundPlan.nextStatus,
+        refundedAmount: resolvedRefundPlan.totalRefundedAmount,
+        lastRefundedAmount: resolvedRefundPlan.refundAmount,
+        refundReason: cancelReason,
+        refundedAt: FieldValue.serverTimestamp(),
+        refundRequest: FieldValue.delete(),
+        lastRefundErrorCode: FieldValue.delete(),
+      });
+      if (data?.salesOrderId) {
+        transaction.update(
+          db.collection("users").doc(ownerUid).collection("sales_orders").doc(String(data.salesOrderId)),
+          {
+            refundedAmount: resolvedRefundPlan.totalRefundedAmount,
+            refundStatus: resolvedRefundPlan.isFullRefund ? "refunded" : "partially_refunded",
+            ...(resolvedRefundPlan.isFullRefund ? {status: "cancelled"} : {}),
+          },
+        );
+      }
+      if (data?.kind === "donation" && data.donationRecordId) {
+        const donationId = String(data.donationRecordId);
+        transaction.set(db.collection("users").doc(ownerUid).collection("donations").doc(donationId), {
+          refundedAmount: resolvedRefundPlan.totalRefundedAmount,
+          refundStatus: resolvedRefundPlan.isFullRefund ? "refunded" : "partially_refunded",
+          refundedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+        if (resolvedRefundPlan.isFullRefund) {
+          transaction.delete(db.collection("users").doc(ownerUid).collection("publicDonations").doc(donationId));
+        }
+      }
+      transaction.set(db.collection("platformFeeLedger").doc(orderNumber), {
+        refundedAmount: resolvedRefundPlan.totalRefundedAmount,
+        collectionStatus: resolvedRefundPlan.isFullRefund ? "refunded" : "partially_refunded",
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+    });
+
+    response.status(200).json({
+      orderNumber,
+      status: resolvedRefundPlan.nextStatus,
+      refundedAmount: resolvedRefundPlan.totalRefundedAmount,
+      remainingAmount: Math.max(0, resolvedRefundPlan.remainingBeforeRefund - resolvedRefundPlan.refundAmount),
     });
   },
 );
@@ -2125,6 +2961,326 @@ export const listBankTransferOrders = onRequest(
       }))
       .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
     response.status(200).json({orders});
+  },
+);
+
+const fetchTossPaymentByOrderId = async (orderNumber: string) => {
+  const authorization = Buffer.from(`${tossSecretKey.value()}:`, "utf8").toString("base64");
+  const response = await fetch(`https://api.tosspayments.com/v1/payments/orders/${encodeURIComponent(orderNumber)}`, {
+    method: "GET",
+    headers: {Authorization: `Basic ${authorization}`},
+  });
+  const result = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(`TOSS_LOOKUP_${response.status}_${cleanString(result.code, 80) || "UNKNOWN"}`);
+  }
+  return result;
+};
+
+const resolvePaymentMonitoringRecords = async (orderNumber: string, operation: "confirmation" | "refund", action: string) => {
+  const batch = db.batch();
+  batch.set(db.collection("paymentMonitoringAlerts").doc(`${orderNumber}-${operation}`), {
+    status: "resolved",
+    resolution: action,
+    resolvedAt: FieldValue.serverTimestamp(),
+    lastDetectedAt: FieldValue.serverTimestamp(),
+  }, {merge: true});
+  batch.set(db.collection("paymentIncidents").doc(`${orderNumber}-stale-${operation}`), {
+    status: "resolved",
+    resolution: action,
+    resolvedAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  }, {merge: true});
+  await batch.commit();
+};
+
+const finalizeReconciledPayment = async (
+  document: FirebaseFirestore.QueryDocumentSnapshot,
+  provider: Record<string, unknown>,
+) => {
+  const orderNumber = document.id;
+  const paymentKey = cleanString(provider.paymentKey, 200);
+  const paymentMethod = cleanString(provider.method, 50);
+  const approvedAt = cleanString(provider.approvedAt, 80) || null;
+  if (!paymentKey) throw new Error("PROVIDER_PAYMENT_KEY_MISSING");
+  const membershipVisibility = await db.runTransaction(async (transaction): Promise<{uid: string; plan: MembershipPlan} | null> => {
+    const current = await transaction.get(document.ref);
+    const data = current.data();
+    if (!current.exists || !data || data.status !== "CONFIRMING") throw new Error("RECONCILIATION_STATE_CHANGED");
+    const decision = decidePaymentReconciliation({
+      orderId: orderNumber,
+      localStatus: data.status,
+      localAmount: data.amount,
+      providerOrderId: provider.orderId,
+      providerTotalAmount: provider.totalAmount,
+      providerStatus: provider.status,
+      providerCancels: provider.cancels,
+    });
+    if (decision.action !== "finalize-payment") throw new Error("RECONCILIATION_DECISION_CHANGED");
+
+    const commonUpdate = {
+      status: "PAID",
+      paymentKey,
+      pendingPaymentKey: FieldValue.delete(),
+      paymentMethod,
+      approvedAt,
+      paidAt: FieldValue.serverTimestamp(),
+      reconciledAt: FieldValue.serverTimestamp(),
+      reconciliationSource: "toss-order-lookup",
+    };
+
+    if (data.kind === "membership") {
+      const periodStartedAt = approvedAt && !Number.isNaN(Date.parse(approvedAt)) ? new Date(approvedAt) : new Date();
+      const periodEndsAt = new Date(periodStartedAt);
+      if (data.billingCycle === "annual") periodEndsAt.setUTCFullYear(periodEndsAt.getUTCFullYear() + 1);
+      else periodEndsAt.setUTCMonth(periodEndsAt.getUTCMonth() + 1);
+      transaction.update(document.ref, {
+        ...commonUpdate,
+        periodStartedAt: Timestamp.fromDate(periodStartedAt),
+        periodEndsAt: Timestamp.fromDate(periodEndsAt),
+      });
+      transaction.set(db.collection("users").doc(String(data.ownerUid)), {
+        membershipPlan: data.planId,
+        membershipBillingCycle: data.billingCycle,
+        membershipPeriodStartedAt: Timestamp.fromDate(periodStartedAt),
+        membershipPeriodEndsAt: Timestamp.fromDate(periodEndsAt),
+        membershipPaymentProvider: "toss",
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      return {uid: String(data.ownerUid), plan: data.planId as MembershipPlan};
+    }
+
+    const ownerUid = String(data.ownerUid);
+    transaction.update(document.ref, commonUpdate);
+    if (data.kind === "donation") {
+      const donationId = String(data.donationRecordId);
+      const donationRecord = {
+        blockId: data.blockId,
+        targetUsername: data.targetUsername,
+        nickname: data.nickname,
+        message: data.message,
+        amount: data.amount,
+        sellerPlan: data.sellerPlan,
+        platformFeePercent: data.platformFeePercent,
+        platformFeeAmount: data.platformFeeAmount,
+        sellerNetAmount: data.sellerNetAmount,
+        paymentId: orderNumber,
+        paymentProvider: "toss",
+        createdAt: FieldValue.serverTimestamp(),
+      };
+      transaction.set(db.collection("users").doc(ownerUid).collection("donations").doc(donationId), donationRecord);
+      transaction.set(db.collection("users").doc(ownerUid).collection("publicDonations").doc(donationId), {
+        blockId: data.blockId,
+        targetUsername: data.targetUsername,
+        nickname: data.nickname,
+        message: data.message,
+        amount: data.amount,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    } else {
+      transaction.update(db.collection("users").doc(ownerUid).collection("sales_orders").doc(String(data.salesOrderId)), {
+        status: "paid",
+        fulfillmentStatus: "preparing",
+        paymentProvider: "toss",
+        paymentMethod,
+        paidAt: approvedAt,
+      });
+    }
+    writePlatformFeeLedger(transaction, orderNumber, ownerUid, data, "toss");
+    return null;
+  });
+
+  if (membershipVisibility) {
+    await syncProfilePlanVisibility(membershipVisibility.uid, membershipVisibility.plan);
+  }
+  await resolvePaymentMonitoringRecords(orderNumber, "confirmation", "provider-confirmed-payment");
+};
+
+const finalizeReconciledRefund = async (
+  document: FirebaseFirestore.QueryDocumentSnapshot,
+  provider: Record<string, unknown>,
+) => {
+  const orderNumber = document.id;
+  await db.runTransaction(async (transaction) => {
+    const current = await transaction.get(document.ref);
+    const data = current.data();
+    if (!current.exists || !data || data.status !== "REFUNDING") throw new Error("RECONCILIATION_STATE_CHANGED");
+    const decision = decidePaymentReconciliation({
+      orderId: orderNumber,
+      localStatus: data.status,
+      localAmount: data.amount,
+      localRefundedAmount: data.refundedAmount,
+      requestedRefundAmount: data.refundRequest?.amount,
+      providerOrderId: provider.orderId,
+      providerTotalAmount: provider.totalAmount,
+      providerStatus: provider.status,
+      providerCancels: provider.cancels,
+    });
+    if (decision.action !== "finalize-refund") throw new Error("RECONCILIATION_DECISION_CHANGED");
+    const fullyRefunded = decision.nextStatus === "REFUNDED";
+    const ownerUid = String(data.ownerUid);
+    transaction.update(document.ref, {
+      status: decision.nextStatus,
+      refundedAmount: decision.refundedAmount,
+      refundedAt: FieldValue.serverTimestamp(),
+      refundRequest: FieldValue.delete(),
+      lastRefundErrorCode: FieldValue.delete(),
+      reconciledAt: FieldValue.serverTimestamp(),
+      reconciliationSource: "toss-order-lookup",
+    });
+    if (data.salesOrderId) {
+      transaction.update(db.collection("users").doc(ownerUid).collection("sales_orders").doc(String(data.salesOrderId)), {
+        refundedAmount: decision.refundedAmount,
+        refundStatus: fullyRefunded ? "refunded" : "partially_refunded",
+        ...(fullyRefunded ? {status: "cancelled"} : {}),
+      });
+    }
+    if (data.kind === "donation" && data.donationRecordId) {
+      const donationId = String(data.donationRecordId);
+      transaction.set(db.collection("users").doc(ownerUid).collection("donations").doc(donationId), {
+        refundedAmount: decision.refundedAmount,
+        refundStatus: fullyRefunded ? "refunded" : "partially_refunded",
+        refundedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      if (fullyRefunded) transaction.delete(db.collection("users").doc(ownerUid).collection("publicDonations").doc(donationId));
+    }
+    transaction.set(db.collection("platformFeeLedger").doc(orderNumber), {
+      refundedAmount: decision.refundedAmount,
+      collectionStatus: fullyRefunded ? "refunded" : "partially_refunded",
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+  });
+  await resolvePaymentMonitoringRecords(orderNumber, "refund", "provider-confirmed-refund");
+};
+
+export const monitorStalePaymentOperations = onSchedule(
+  {
+    region: "asia-northeast3",
+    schedule: "every 15 minutes",
+    timeZone: "Asia/Seoul",
+    memory: "256MiB",
+    timeoutSeconds: 120,
+    secrets: [tossSecretKey],
+  },
+  async () => {
+    const snapshot = await db.collection("tossPaymentOrders")
+      .where("status", "in", ["CONFIRMING", "REFUNDING"])
+      .limit(50)
+      .get();
+    const staleBefore = Date.now() - 10 * 60 * 1000;
+    const stale = snapshot.docs.filter((document) => {
+      const data = document.data();
+      const startedAt = data.status === "REFUNDING"
+        ? data.refundRequest?.requestedAt
+        : data.confirmingAt;
+      return startedAt instanceof Timestamp && startedAt.toMillis() <= staleBefore;
+    });
+    if (!stale.length) return;
+
+    const flagForManualReview = async (document: FirebaseFirestore.QueryDocumentSnapshot, reason: string) => {
+      const data = document.data();
+      const operation = data.status === "REFUNDING" ? "refund" : "confirmation";
+      const alertRef = db.collection("paymentMonitoringAlerts").doc(`${document.id}-${operation}`);
+      const batch = db.batch();
+      batch.set(alertRef, {
+        orderNumber: document.id,
+        kind: `stale-${operation}`,
+        paymentStatus: data.status,
+        ownerUid: cleanString(data.ownerUid, 128),
+        paymentProvider: cleanString(data.paymentProvider, 30),
+        hasRecoveryKey: typeof data.pendingPaymentKey === "string" && data.pendingPaymentKey.length > 0,
+        status: "open",
+        reconciliationReason: reason,
+        firstDetectedAt: FieldValue.serverTimestamp(),
+        lastDetectedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      batch.set(db.collection("paymentIncidents").doc(`${document.id}-stale-${operation}`), {
+        orderNumber: document.id,
+        kind: `stale-${operation}`,
+        status: "open",
+        details: {
+          paymentStatus: data.status,
+          hasRecoveryKey: typeof data.pendingPaymentKey === "string" && data.pendingPaymentKey.length > 0,
+          reconciliationReason: reason,
+        },
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      await batch.commit();
+    };
+
+    let recovered = 0;
+    let manualReview = 0;
+    for (let offset = 0; offset < stale.length; offset += 5) {
+      await Promise.all(stale.slice(offset, offset + 5).map(async (document) => {
+        const data = document.data();
+        try {
+          const provider = await fetchTossPaymentByOrderId(document.id);
+          const decision = decidePaymentReconciliation({
+            orderId: document.id,
+            localStatus: data.status,
+            localAmount: data.amount,
+            localRefundedAmount: data.refundedAmount,
+            requestedRefundAmount: data.refundRequest?.amount,
+            providerOrderId: provider.orderId,
+            providerTotalAmount: provider.totalAmount,
+            providerStatus: provider.status,
+            providerCancels: provider.cancels,
+          });
+          if (decision.action === "finalize-payment") await finalizeReconciledPayment(document, provider);
+          else if (decision.action === "finalize-refund") await finalizeReconciledRefund(document, provider);
+          else {
+            manualReview += 1;
+            await flagForManualReview(document, decision.reason);
+            return;
+          }
+          recovered += 1;
+        } catch (error) {
+          manualReview += 1;
+          const reason = error instanceof Error ? cleanString(error.message, 160) : "reconciliation-error";
+          await flagForManualReview(document, reason);
+          logger.error("Automatic payment reconciliation failed", paymentOperationalEvent(
+            OPERATIONAL_EVENT_CODES.paymentReconciliationFailed,
+            {orderNumber: document.id, reason},
+          ));
+        }
+      }));
+    }
+    if (manualReview > 0) {
+      logger.error("Stale payment operations require reconciliation", paymentOperationalEvent(
+        OPERATIONAL_EVENT_CODES.paymentManualReviewRequired,
+        {
+        count: manualReview,
+        recovered,
+        orderNumbers: stale.map((document) => document.id),
+        },
+      ));
+    } else if (recovered > 0) {
+      logger.info("Stale payment operations reconciled automatically", {recovered});
+    }
+  },
+);
+
+export const reportOpenPaymentIncidents = onSchedule(
+  {
+    region: "asia-northeast3",
+    schedule: "every day 09:00",
+    timeZone: "Asia/Seoul",
+    memory: "256MiB",
+    timeoutSeconds: 60,
+  },
+  async () => {
+    const [incidents, alerts] = await Promise.all([
+      db.collection("paymentIncidents").where("status", "==", "open").limit(100).get(),
+      db.collection("paymentMonitoringAlerts").where("status", "==", "open").limit(100).get(),
+    ]);
+    if (incidents.empty && alerts.empty) return;
+    logger.error("Open payment incidents require operator review", paymentOperationalEvent(
+      OPERATIONAL_EVENT_CODES.paymentOpenIncidents,
+      summarizeOpenPaymentRecords(
+        incidents.docs.map((document) => document.id),
+        alerts.docs.map((document) => document.id),
+      ),
+    ));
   },
 );
 
@@ -3772,6 +4928,22 @@ export const requestEmailSignupCode = onCall({
   await assertInviteAvailable(code);
 
   try {
+    const rateLimit = await enforcePublicRateLimit({
+      scope: "email-signup-code",
+      subject: cleanString(request.rawRequest.ip || "unknown", 96),
+      maxRequests: 10,
+      windowMs: 60 * 60 * 1000,
+    });
+    if (!rateLimit.allowed) {
+      throw new HttpsError("resource-exhausted", "인증코드 요청이 너무 많습니다. 잠시 후 다시 시도해주세요.");
+    }
+  } catch (error) {
+    if (error instanceof HttpsError) throw error;
+    logger.error("Email signup rate limit check failed", {error});
+    throw new HttpsError("unavailable", "인증코드 요청을 확인하지 못했습니다. 잠시 후 다시 시도해주세요.");
+  }
+
+  try {
     const existingUser = await getAuth().getUserByEmail(email);
     if (existingUser.emailVerified) {
       throw new HttpsError("already-exists", "이미 가입된 이메일이에요. 로그인해주세요.");
@@ -4235,6 +5407,30 @@ export const getSiteAdminDashboard = onCall(betaCallableOptions, async (request)
       membershipRevenue: Array.from(membershipPaymentsByUid.values()).reduce((sum, payment) => sum + payment.amount, 0),
       planBreakdown,
     },
+  };
+});
+
+export const getSiteAdminDiagnostics = onCall(betaCallableOptions, async (request) => {
+  requireSiteAdmin(request);
+  const [clientErrors, cspViolations] = await Promise.all([
+    db.collection("clientErrorReports").orderBy("lastSeenAt", "desc").limit(50).get(),
+    db.collection("cspViolationReports").orderBy("lastSeenAt", "desc").limit(50).get(),
+  ]);
+  return {
+    clientErrors: clientErrors.docs.flatMap((item) => {
+      const data = item.data();
+      if (isNonActionableInjectedBridgeError(data.message, data.stack)) return [];
+      return [toAdminClientErrorDiagnostic(
+        item.id,
+        data,
+        serializeTimestamp(data.lastSeenAt),
+      )];
+    }),
+    cspViolations: cspViolations.docs.map((item) => toAdminCspDiagnostic(
+      item.id,
+      item.data(),
+      serializeTimestamp(item.data().lastSeenAt),
+    )),
   };
 });
 

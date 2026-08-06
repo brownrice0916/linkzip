@@ -14,10 +14,15 @@ const BankTransferInstructions: React.FC<Props> = ({ orderNumber, amount, instru
   const [reporting, setReporting] = useState(false);
   const [reported, setReported] = useState(false);
   const [error, setError] = useState('');
+  const [copyMessage, setCopyMessage] = useState('');
 
   const copy = async (value: string) => {
-    await navigator.clipboard.writeText(value);
-    alert('복사했습니다.');
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyMessage('클립보드에 복사했습니다.');
+    } catch {
+      setCopyMessage('복사하지 못했습니다. 값을 직접 선택해 복사해주세요.');
+    }
   };
 
   const reportDeposit = async () => {
@@ -34,7 +39,8 @@ const BankTransferInstructions: React.FC<Props> = ({ orderNumber, amount, instru
     }
   };
   return (
-    <div className="space-y-4 rounded-3xl border border-amber-200 bg-amber-50 p-5 text-left">
+    <div className="space-y-4 rounded-3xl border border-amber-200 bg-amber-50 p-5 text-left" aria-busy={reporting}>
+      <p className="sr-only" role="status" aria-live="polite">{copyMessage}</p>
       <div className="flex items-start gap-3">
         <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-amber-400 text-amber-950"><Landmark className="h-5 w-5" /></span>
         <div><h3 className="text-sm font-black text-gray-950">주문이 접수되었습니다</h3><p className="mt-1 text-[11px] font-semibold leading-relaxed text-gray-600">아래 계좌로 정확한 금액을 입금해주세요. 입금 후에는 반드시 아래의 <strong className="font-black text-gray-950">‘입금했어요’</strong> 버튼을 눌러야 확인 요청이 전달됩니다.</p></div>
@@ -49,7 +55,7 @@ const BankTransferInstructions: React.FC<Props> = ({ orderNumber, amount, instru
       </dl>
       <p className="text-[10px] font-bold text-amber-800">입금 기한: {new Date(instructions.expiresAt).toLocaleString('ko-KR')}</p>
       {reported ? (
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-3 text-center">
+        <div role="status" aria-live="polite" className="rounded-2xl border border-emerald-200 bg-emerald-50 p-3 text-center">
           <p className="text-xs font-black text-emerald-800">입금 확인 요청이 접수되었습니다</p>
           <p className="mt-1 text-[10px] font-semibold leading-relaxed text-emerald-700">관리자가 실제 입금을 확인한 뒤 파일 다운로드 또는 플랜 이용이 활성화됩니다.</p>
         </div>
@@ -62,7 +68,7 @@ const BankTransferInstructions: React.FC<Props> = ({ orderNumber, amount, instru
           </button>
         </div>
       )}
-      {error && <p className="rounded-xl bg-red-50 px-3 py-2 text-[10px] font-bold text-red-600">{error}</p>}
+      {error && <p role="alert" aria-live="assertive" className="rounded-xl bg-red-50 px-3 py-2 text-[10px] font-bold text-red-600">{error}</p>}
       {onDone && <button type="button" onClick={onDone} className="w-full cursor-pointer rounded-2xl border border-gray-200 bg-white py-3 text-xs font-black text-gray-600 transition hover:bg-gray-50">{reported ? '확인' : '나중에 확인하기'}</button>}
     </div>
   );

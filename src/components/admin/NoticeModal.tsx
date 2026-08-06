@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, FileText, Trash2, X } from 'lucide-react';
 import type { NoticeConfig } from '../../store/useStore';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 
 const MAX_NOTICES = 3;
 
@@ -59,6 +60,8 @@ export const NoticeModal: React.FC<NoticeModalProps> = ({
   }, [initialNotices, initialNotice, initialEditingId, initialEditingIndex, createOnOpen]);
 
   const [draft, setDraft] = useState<NoticeConfig>(preparedState.draft);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(isOpen, dialogRef, onClose);
 
   const updateEditingNotice = (updates: Partial<NoticeConfig>) => {
     setDraft((current) => ({ ...current, ...updates }));
@@ -100,10 +103,10 @@ export const NoticeModal: React.FC<NoticeModalProps> = ({
 
   return (
     <div className="notice-modal-backdrop fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 font-sans sm:items-center sm:p-4">
-      <div className="notice-modal-panel flex max-h-[86dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-[24px] border border-gray-200 bg-[#FCFBF7] shadow-2xl sm:max-h-[92dvh] sm:rounded-[28px]">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="notice-modal-title" tabIndex={-1} className="notice-modal-panel flex max-h-[86dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-[24px] border border-gray-200 bg-[#FCFBF7] shadow-2xl sm:max-h-[92dvh] sm:rounded-[28px]">
         <div className="notice-modal-header flex items-center justify-between border-b border-gray-200 px-4 py-3 sm:px-7 sm:py-4">
           <div>
-            <h2 className="text-[17px] font-black text-gray-950 sm:text-lg">{createOnOpen ? '공지 추가' : '공지 수정'}</h2>
+            <h2 id="notice-modal-title" className="text-[17px] font-black text-gray-950 sm:text-lg">{createOnOpen ? '공지 추가' : '공지 수정'}</h2>
             <p className="mt-1 text-xs font-semibold text-gray-500">공지는 최대 3개까지 등록할 수 있어요.</p>
           </div>
           <button type="button" onClick={onClose} aria-label="닫기" className="cursor-pointer rounded-full p-2 text-gray-500 transition hover:bg-gray-100 hover:text-black">

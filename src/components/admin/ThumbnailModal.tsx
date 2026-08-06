@@ -5,6 +5,7 @@ import { availableIcons } from '../../lib/icons';
 import { uploadPublicImage } from '../../services/storageService';
 import clsx from 'clsx';
 import { useStore } from '../../store/useStore';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 
 interface ThumbnailModalProps {
   isOpen: boolean;
@@ -70,6 +71,7 @@ export const ThumbnailModal: React.FC<ThumbnailModalProps> = ({
   const [zoom, setZoom] = useState(currentZoom);
   const [searchQuery, setSearchQuery] = useState('');
   const [uploading, setUploading] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const cropFrameRef = useRef<HTMLDivElement | null>(null);
   const cropInteractionRef = useRef<{
     mode: CropMode;
@@ -84,15 +86,14 @@ export const ThumbnailModal: React.FC<ThumbnailModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    const previousOverflow = document.body.style.overflow;
     const previousOverscrollBehavior = document.body.style.overscrollBehavior;
-    document.body.style.overflow = 'hidden';
     document.body.style.overscrollBehavior = 'none';
     return () => {
-      document.body.style.overflow = previousOverflow;
       document.body.style.overscrollBehavior = previousOverscrollBehavior;
     };
   }, [isOpen]);
+
+  useModalFocusTrap(isOpen, dialogRef, onClose);
 
   const filteredIcons = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -224,26 +225,26 @@ export const ThumbnailModal: React.FC<ThumbnailModalProps> = ({
     onClose();
   };
 
-  const applyDisabled = activeTab === 'image' && !draftImageUrl;
+  const applyDisabled = uploading || (activeTab === 'image' && !draftImageUrl);
   return createPortal(
     <div className="thumbnail-modal-backdrop fixed inset-0 z-[10000] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]">
-      <div role="dialog" aria-modal="true" aria-labelledby="thumbnail-modal-title" className="thumbnail-modal-panel flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-gray-200 bg-white shadow-2xl">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="thumbnail-modal-title" aria-describedby="thumbnail-modal-description" tabIndex={-1} className="thumbnail-modal-panel flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-gray-200 bg-white shadow-2xl">
         <div className="thumbnail-modal-header flex shrink-0 items-center justify-between border-b border-gray-100 px-6 py-5">
           <div>
             <h2 id="thumbnail-modal-title" className="thumbnail-modal-title text-xl font-black tracking-tight text-gray-950">{imageOnly ? tr('이미지 편집', 'Edit image') : tr('썸네일', 'Thumbnail')}</h2>
-            <p className="thumbnail-modal-description mt-1 text-xs font-semibold text-gray-500">{imageOnly ? tr('선택 상자를 움직이고 모서리를 당겨 자를 영역을 정해 주세요.', 'Move the selection and drag a corner to choose the crop area.') : tr('이미지, 아이콘 또는 표시 안 함을 선택해 주세요.', 'Choose an image, icon, or none.')}</p>
+            <p id="thumbnail-modal-description" className="thumbnail-modal-description mt-1 text-xs font-semibold text-gray-500">{imageOnly ? tr('선택 상자를 움직이고 모서리를 당겨 자를 영역을 정해 주세요.', 'Move the selection and drag a corner to choose the crop area.') : tr('이미지, 아이콘 또는 표시 안 함을 선택해 주세요.', 'Choose an image, icon, or none.')}</p>
           </div>
           <button type="button" onClick={onClose} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-gray-100 hover:text-black" aria-label={imageOnly ? tr('이미지 편집창 닫기', 'Close image editor') : tr('썸네일 선택창 닫기', 'Close thumbnail picker')}><X className="h-5 w-5" /></button>
         </div>
 
         {!imageOnly && <div className="thumbnail-modal-tabs shrink-0 px-6 pt-5">
-          <div className="grid grid-cols-3 gap-1 rounded-2xl bg-gray-100 p-1.5">
+          <div role="group" aria-label={tr('썸네일 유형', 'Thumbnail type')} className="grid grid-cols-3 gap-1 rounded-2xl bg-gray-100 p-1.5">
             {([
               ['image', tr('이미지', 'Image')],
               ['icon', tr('아이콘', 'Icon')],
               ['none', tr('없음', 'None')],
             ] as const).map(([value, label]) => (
-              <button key={value} type="button" onClick={() => setActiveTab(value)} className={clsx('cursor-pointer rounded-xl px-3 py-2.5 text-xs font-black transition', activeTab === value ? 'bg-white text-black shadow-sm' : 'text-gray-500 hover:text-black')}>{label}</button>
+              <button key={value} type="button" aria-pressed={activeTab === value} onClick={() => setActiveTab(value)} className={clsx('cursor-pointer rounded-xl px-3 py-2.5 text-xs font-black transition', activeTab === value ? 'bg-white text-black shadow-sm' : 'text-gray-500 hover:text-black')}>{label}</button>
             ))}
           </div>
         </div>}
@@ -255,7 +256,7 @@ export const ThumbnailModal: React.FC<ThumbnailModalProps> = ({
                 <label className="flex aspect-[16/9] w-full cursor-pointer flex-col items-center justify-center gap-3 rounded-3xl border-2 border-dashed border-gray-300 bg-gray-50 transition hover:border-black hover:bg-white">
                   <UploadCloud className="h-9 w-9 text-gray-400" />
                   <span className="text-sm font-black text-gray-700">{uploading ? tr('업로드 중...', 'Uploading...') : tr('이미지 업로드', 'Upload image')}</span>
-                  <input type="file" accept="image/*" onChange={handleFileUpload} disabled={uploading} className="hidden" />
+                  <input type="file" accept="image/*" onChange={handleFileUpload} disabled={uploading} aria-label={tr('썸네일 이미지 선택', 'Choose thumbnail image')} className="sr-only" />
                 </label>
               ) : (
                 <>
@@ -316,7 +317,7 @@ export const ThumbnailModal: React.FC<ThumbnailModalProps> = ({
                   <p className="text-center text-[10px] font-bold text-gray-500">{tr('상자 안을 드래그해 이동하고, 모서리를 당겨 자를 크기를 조절하세요.', 'Drag inside to move and pull a corner to resize the crop.')}</p>
                   <label className="flex cursor-pointer items-center justify-center gap-2 rounded-2xl border border-gray-200 bg-white px-4 py-3 text-xs font-black text-gray-700 transition hover:border-black hover:text-black">
                     <ImageIcon className="h-4 w-4" />{tr('다른 이미지 선택', 'Choose another image')}
-                    <input type="file" accept="image/*" onChange={handleFileUpload} disabled={uploading} className="hidden" />
+                    <input type="file" accept="image/*" onChange={handleFileUpload} disabled={uploading} aria-label={tr('다른 썸네일 이미지 선택', 'Choose another thumbnail image')} className="sr-only" />
                   </label>
                 </>
               )}
@@ -327,13 +328,13 @@ export const ThumbnailModal: React.FC<ThumbnailModalProps> = ({
             <div className="space-y-4">
               <label className="thumbnail-icon-search relative block">
                 <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-                <input value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={tr('아이콘 검색', 'Search icons')} className="h-12 w-full rounded-2xl border border-gray-200 bg-gray-50 pl-11 pr-4 text-sm font-bold outline-none transition focus:border-black focus:bg-white" />
+                <input type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={tr('아이콘 검색', 'Search icons')} aria-label={tr('아이콘 검색', 'Search icons')} className="h-12 w-full rounded-2xl border border-gray-200 bg-gray-50 pl-11 pr-4 text-sm font-bold outline-none transition focus:border-black focus:bg-white" />
               </label>
               <div className="thumbnail-icon-grid grid grid-cols-4 gap-3 sm:grid-cols-6">
                 {filteredIcons.map((item) => {
                   const Icon = item.icon;
                   return (
-                    <button key={item.id} type="button" onClick={() => setDraftIconName(item.id)} className={clsx('thumbnail-icon-option flex aspect-square cursor-pointer flex-col items-center justify-center gap-1.5 rounded-2xl border p-2 transition', draftIconName === item.id ? 'border-black bg-black text-white ring-2 ring-gray-200' : 'border-gray-200 bg-white text-gray-700 hover:border-gray-400 hover:bg-gray-50')}>
+                    <button key={item.id} type="button" aria-pressed={draftIconName === item.id} onClick={() => setDraftIconName(item.id)} className={clsx('thumbnail-icon-option flex aspect-square cursor-pointer flex-col items-center justify-center gap-1.5 rounded-2xl border p-2 transition', draftIconName === item.id ? 'border-black bg-black text-white ring-2 ring-gray-200' : 'border-gray-200 bg-white text-gray-700 hover:border-gray-400 hover:bg-gray-50')}>
                       <Icon className="h-5 w-5" />
                       <span className="w-full truncate text-center text-[9px] font-bold">{item.name}</span>
                     </button>

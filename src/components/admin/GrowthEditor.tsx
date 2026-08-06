@@ -2,15 +2,12 @@ import React, { useState, useEffect } from "react";
 import { useStore, type CollectedCustomerData } from "../../store/useStore";
 import { 
   MessageCircle, 
-  Calendar, 
   Download, 
   Contact, 
-  Bell, 
   ShoppingBag, 
   Heart, 
   Users, 
   Tv, 
-  ChevronRight, 
   X, 
   FileText, 
   Search, 
@@ -18,9 +15,8 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { listCustomerData, removeCustomerData } from "../../services/customerDataService";
-import { subscribeToGuestbook } from "../../services/guestbookService";
+import { getGuestbookEntryCount } from "../../services/guestbookService";
 import {
-  subscribeToSalesOrders,
   manageBankTransferOrder,
   listBankTransferOrders,
   updateSalesOrderFulfillment,
@@ -37,6 +33,10 @@ import {
 import clsx from "clsx";
 import { entitlementsForPlan } from "../../domain/membershipPlans";
 import { requestUpgradePrompt } from "../UpgradePromptHost";
+import { confirmInPage } from "../../utils/confirmInPage";
+
+// Kept temporarily for a rollback-safe migration while commerce moves to Store.
+const SHOW_LEGACY_COMMERCE_IN_CUSTOMER_DATA = false;
 
 export const GrowthEditor: React.FC = () => {
   const { user, profile, customLinks, language, membershipPlan } = useStore();
@@ -44,14 +44,13 @@ export const GrowthEditor: React.FC = () => {
   const tr = (ko: string, en: string) => language === 'ko' ? ko : en;
 
   const [collectedData, setCollectedData] = useState<CollectedCustomerData[]>([]);
-  const [loading, setLoading] = useState(true);
   const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [anonymousMessages, setAnonymousMessages] = useState<AnonymousMessage[]>([]);
   const [messagesExpanded, setMessagesExpanded] = useState(false);
   const [guestbookEntryCount, setGuestbookEntryCount] = useState(0);
   const [guestbookCountLoading, setGuestbookCountLoading] = useState(true);
-  const [salesOrders, setSalesOrders] = useState<SalesOrder[]>([]);
+  const [salesOrders] = useState<SalesOrder[]>([]);
   const [salesExpanded, setSalesExpanded] = useState(false);
   const [buyersExpanded, setBuyersExpanded] = useState(false);
   const [bankTransferOrders, setBankTransferOrders] = useState<BankTransferOrderSummary[]>([]);
@@ -60,16 +59,12 @@ export const GrowthEditor: React.FC = () => {
   useEffect(() => {
     const fetchData = async () => {
       if (!user?.uid) {
-        setLoading(false);
         return;
       }
       try {
-        setLoading(true);
         setCollectedData(await listCustomerData(user.uid));
       } catch (err) {
         console.error('Error fetching collected customer data:', err);
-      } finally {
-        setLoading(false);
       }
     };
 
@@ -117,35 +112,24 @@ export const GrowthEditor: React.FC = () => {
     }
 
     setGuestbookCountLoading(true);
-    return subscribeToGuestbook(
-      targetUsername,
-      (entries) => {
-        setGuestbookEntryCount(entries.length);
+    let active = true;
+    void getGuestbookEntryCount(targetUsername)
+      .then((count) => {
+        if (!active) return;
+        setGuestbookEntryCount(count);
         setGuestbookCountLoading(false);
-      },
-      (error) => {
+      })
+      .catch((error) => {
+        if (!active) return;
         console.error('Error fetching guestbook entry count:', error);
         setGuestbookEntryCount(0);
         setGuestbookCountLoading(false);
-      },
-    );
+      });
+    return () => { active = false; };
   }, [profile.username]);
 
-  useEffect(() => {
-    if (!user?.uid) {
-      setSalesOrders([]);
-      return;
-    }
-    return subscribeToSalesOrders(user.uid, setSalesOrders, (error) => {
-      console.error('Error fetching sales orders:', error);
-      setSalesOrders([]);
-    });
-  }, [user?.uid]);
-
   // Counts based on customLinks
-  const customerInfoBlocksCount = customLinks.filter(l => l.type === 'customer_info').length;
   const fileBlocksCount = customLinks.filter(l => l.type === 'file').length;
-  const donationBlocksCount = customLinks.filter(l => l.type === 'donation').length;
   const anonymousMessageBlocksCount = customLinks.filter(l => l.type === 'anonymous_message').length;
   const profileMessages = anonymousMessages.filter((message) => message.targetUsername === profile.username);
   const unreadMessagesCount = profileMessages.filter((message) => !message.isRead).length;
@@ -182,7 +166,7 @@ export const GrowthEditor: React.FC = () => {
 
   const handleOrderStatus = async (order: SalesOrder, status: SalesOrder['status']) => {
     if (!user?.uid) return;
-    if (status === 'paid' && !window.confirm(tr('실제 입금 내역과 입금자명을 확인하셨나요? 입금 확인을 누르면 판매가 완료 처리됩니다.', 'Have you verified the deposit and depositor name? Confirming marks this sale as completed.'))) return;
+    if (status === 'paid' && !await confirmInPage(tr('실제 입금 내역과 입금자명을 확인하셨나요? 입금 확인을 누르면 판매가 완료 처리됩니다.', 'Have you verified the deposit and depositor name? Confirming marks this sale as completed.'), { confirmLabel: tr('입금 확인', 'Confirm payment'), destructive: false })) return;
     try {
       if (order.paymentProvider === 'bank_transfer') {
         await manageBankTransferOrder(order.orderNumber, status === 'paid' ? 'confirm' : 'cancel');
@@ -197,12 +181,12 @@ export const GrowthEditor: React.FC = () => {
   };
 
   const handleCancelOrder = async (order: SalesOrder) => {
-    if (!window.confirm(tr('이 주문을 정말 취소하시겠습니까? 취소 후에도 구매자 내역은 보관됩니다.', 'Cancel this order? The buyer record will be kept.'))) return;
+    if (!await confirmInPage(tr('이 주문을 정말 취소하시겠습니까? 취소 후에도 구매자 내역은 보관됩니다.', 'Cancel this order? The buyer record will be kept.'), { confirmLabel: tr('주문 취소', 'Cancel order') })) return;
     await handleOrderStatus(order, 'cancelled');
   };
 
   const handleRestoreOrder = async (order: SalesOrder) => {
-    if (!user?.uid || !window.confirm(tr('이 주문을 입금 대기 상태로 되돌리시겠습니까? 다시 입금 확인을 해야 판매가 확정됩니다.', 'Restore this order to pending payment? It must be confirmed again before the sale is completed.'))) return;
+    if (!user?.uid || !await confirmInPage(tr('이 주문을 입금 대기 상태로 되돌리시겠습니까? 다시 입금 확인을 해야 판매가 확정됩니다.', 'Restore this order to pending payment? It must be confirmed again before the sale is completed.'), { confirmLabel: tr('입금 대기로 변경', 'Restore'), destructive: false })) return;
     try {
       if (order.paymentProvider === 'bank_transfer') {
         await manageBankTransferOrder(order.orderNumber, 'restore');
@@ -255,7 +239,7 @@ export const GrowthEditor: React.FC = () => {
   };
 
   const handleDeleteAnonymousMessage = async (id: string) => {
-    if (!user?.uid || !window.confirm(tr('이 메시지를 삭제하시겠습니까?', 'Delete this message?'))) return;
+    if (!user?.uid || !await confirmInPage(tr('이 메시지를 삭제하시겠습니까?', 'Delete this message?'), { confirmLabel: tr('메시지 삭제', 'Delete') })) return;
     try {
       await deleteAnonymousMessage(user.uid, id);
     } catch (error) {
@@ -269,7 +253,7 @@ export const GrowthEditor: React.FC = () => {
   };
 
   const handleDeleteItem = async (id: string) => {
-    if (!window.confirm('이 수집 항목을 삭제하시겠습니까?')) return;
+    if (!await confirmInPage('이 수집 항목을 삭제하시겠습니까?', { confirmLabel: '항목 삭제' })) return;
     try {
       if (user?.uid) {
         await removeCustomerData(user.uid, id);
@@ -397,8 +381,8 @@ export const GrowthEditor: React.FC = () => {
         </div>
       </div>
 
-      {/* 2. Sales Performance Card (Matching Screenshot 2) */}
-      <div className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-xs sm:rounded-3xl">
+      {/* Commerce reporting and order operations now live in Store > 주문·매출. */}
+      {SHOW_LEGACY_COMMERCE_IN_CUSTOMER_DATA && <div className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-xs sm:rounded-3xl">
         
         {/* Card Header Bar */}
         <div className="flex items-center justify-between gap-3 bg-black px-4 py-3.5 text-white sm:px-6 sm:py-4">
@@ -464,10 +448,10 @@ export const GrowthEditor: React.FC = () => {
           ))}
 
         </div>
-      </div>
+      </div>}
 
       {/* 3. Product buyers and order management */}
-      <section className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-xs sm:rounded-3xl">
+      {SHOW_LEGACY_COMMERCE_IN_CUSTOMER_DATA && <section className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-xs sm:rounded-3xl">
         <div className="flex items-start justify-between gap-3 bg-black px-4 py-3.5 text-white sm:items-center sm:px-6 sm:py-4">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
             <h2 className="shrink-0 text-sm font-extrabold tracking-tight sm:text-base">{tr('상품 구매자', 'Product buyers')}</h2>
@@ -615,6 +599,17 @@ export const GrowthEditor: React.FC = () => {
               )}
             </div>
           )}
+        </div>
+      </section>}
+
+      <section className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-xs sm:rounded-3xl">
+        <div className="flex items-center justify-between gap-3 bg-black px-4 py-3.5 text-white sm:px-6 sm:py-4">
+          <div className="flex items-center gap-3"><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-pink-500"><Heart className="h-4 w-4" /></span><div><h2 className="text-sm font-extrabold sm:text-base">{tr('후원 관리', 'Donations')}</h2><p className="text-[10px] font-bold text-gray-400">{tr('후원 입금 확인과 상태 관리', 'Review donation transfers')}</p></div></div>
+          <span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-black">{bankTransferOrders.filter((order) => order.kind === 'donation').length}건</span>
+        </div>
+        <div className="space-y-3 p-3 sm:p-6">
+          {bankTransferOrders.filter((order) => order.kind === 'donation' && (order.status === 'WAITING_DEPOSIT' || order.status === 'DEPOSIT_REPORTED')).length === 0 && <div className="rounded-2xl bg-gray-50 px-4 py-10 text-center"><Heart className="mx-auto mb-2 h-7 w-7 text-gray-300" /><p className="text-xs font-bold text-gray-400">{tr('확인할 후원 입금이 없습니다.', 'No donation transfers to review.')}</p></div>}
+          {bankTransferOrders.filter((order) => order.kind === 'donation' && (order.status === 'WAITING_DEPOSIT' || order.status === 'DEPOSIT_REPORTED')).map((order) => <article key={order.orderNumber} className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4 ${order.status === 'DEPOSIT_REPORTED' ? 'border-emerald-200 bg-emerald-50' : 'border-pink-200 bg-pink-50'}`}><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><p className="truncate text-xs font-black text-gray-900">{order.nickname || '익명 후원자'} · {order.amount.toLocaleString()}원</p>{order.status === 'DEPOSIT_REPORTED' && <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[9px] font-black text-white">후원자 확인 요청</span>}</div><p className="mt-1 text-[10px] font-bold text-gray-500">입금자 {order.depositorName} · {order.buyerContact}</p></div><div className="flex gap-2"><button type="button" onClick={() => void handleDonationTransfer(order, 'confirm')} className="cursor-pointer rounded-xl bg-black px-3 py-2 text-[10px] font-black text-white">입금 확인</button><button type="button" onClick={() => void handleDonationTransfer(order, 'cancel')} className="cursor-pointer rounded-xl border border-gray-200 bg-white px-3 py-2 text-[10px] font-black text-gray-500">취소</button></div></article>)}
         </div>
       </section>
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   useStore,
@@ -45,10 +45,12 @@ import {
   X,
   Eye,
   EyeOff,
+  Search,
 } from "lucide-react";
 import { getLinkIcon } from "../../lib/icons";
 import { ThumbnailModal } from "./ThumbnailModal";
 import { ProfileImageCropModal } from "./ProfileImageCropModal";
+import { ProfilePhotoModal } from "./ProfilePhotoModal";
 import { SocialModal } from "./SocialModal";
 import { AddBlockModal } from "./AddBlockModal";
 import { ProfitAccountModal } from "./ProfitAccountModal";
@@ -82,6 +84,20 @@ const normalizeLinkUrl = (value: string) => {
   if (!trimmed) return "";
   if (/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
+};
+
+const isReservationSchedulePast = (schedule: ReservationScheduleItem, now = new Date()) => {
+  const dateValue = schedule.endDate || schedule.startDate;
+  const match = dateValue?.match(/(?:(\d{4})[-./])?(\d{1,2})[-./](\d{1,2})/);
+  if (!match) return false;
+
+  const year = match[1] ? Number(match[1]) : now.getFullYear();
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const end = new Date(year, month - 1, day, 23, 59, 59, 999);
+  if (end.getFullYear() !== year || end.getMonth() !== month - 1 || end.getDate() !== day) return false;
+
+  return end.getTime() < now.getTime();
 };
 
 const getThumbnailPreviewStyle = (link: CustomLink): React.CSSProperties => {
@@ -128,6 +144,7 @@ const blockHeaderMeta: Record<string, { label: string; icon: React.ComponentType
   store: { label: "스토어", icon: ShoppingBag, badge: "bg-[#111827] text-white" },
   affiliate_product: { label: "어필리에이트 상품", icon: BadgeDollarSign, badge: "bg-[#ffcf4a] text-[#171714]" },
   donation: { label: "후원", icon: Heart, badge: "bg-red-500" },
+  search: { label: "페이지 내 검색", icon: Search, badge: "bg-violet-600" },
 };
 
 const disconnectAccountFromLinks = (links: CustomLink[]): CustomLink[] => links.map((link) => {
@@ -152,6 +169,26 @@ const disconnectAccountFromLinks = (links: CustomLink[]): CustomLink[] => links.
     ...(link.links ? {links: disconnectAccountFromLinks(link.links)} : {}),
   };
 });
+
+/**
+ * Every way a link group can be displayed, as one flat list. `collectionStyle`
+ * and `layout`/`collectionColumns` are two axes in the data, but only five of
+ * their combinations render differently, so the UI offers exactly those five.
+ */
+const COLLECTION_DISPLAY_MODES = [
+  { value: "list", label: "한 줄형", patch: { collectionStyle: "classic", layout: "list" } },
+  { value: "grid", label: "그리드", patch: { collectionStyle: "classic", layout: "grid" } },
+  { value: "carousel", label: "캐러셀", patch: { collectionStyle: "classic", layout: "carousel" } },
+  { value: "image-2", label: "이미지 2열", patch: { collectionStyle: "image", layout: "grid", collectionColumns: 2 } },
+  { value: "image-3", label: "이미지 3열", patch: { collectionStyle: "image", layout: "grid", collectionColumns: 3 } },
+] as const satisfies ReadonlyArray<{ value: string; label: string; patch: Partial<CustomLink> }>;
+
+const resolveCollectionDisplayMode = (collection: CustomLink) => {
+  // Groups created before collectionStyle existed inferred it from layout.
+  const style = collection.collectionStyle || (collection.layout && collection.layout !== "list" ? "image" : "classic");
+  if (style === "image") return collection.collectionColumns === 3 ? "image-3" : "image-2";
+  return collection.layout || "list";
+};
 
 const containsNoticeBlock = (links: CustomLink[]): boolean => links.some((link) => (
   link.type === "notice"
@@ -217,14 +254,32 @@ const LinksEditor = () => {
   const [pendingDeleteLink, setPendingDeleteLink] = useState<CustomLink | null>(null);
   const [blockMenuMode, setBlockMenuMode] = useState<"actions" | "design">("actions");
   const [blockMenuPosition, setBlockMenuPosition] = useState({ top: 0, left: 0 });
+  const blockMenuRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const menu = blockMenuRef.current;
+    if (!menu || !openBlockMenuId) return;
+
+    const viewportPadding = 12;
+    const bounds = menu.getBoundingClientRect();
+    let nextTop = blockMenuPosition.top;
+    if (bounds.bottom > window.innerHeight - viewportPadding) {
+      nextTop -= bounds.bottom - (window.innerHeight - viewportPadding);
+    }
+    if (nextTop < viewportPadding) nextTop = viewportPadding;
+
+    if (Math.abs(nextTop - blockMenuPosition.top) > 0.5) {
+      setBlockMenuPosition((current) => ({ ...current, top: nextTop }));
+    }
+  }, [blockMenuMode, blockMenuPosition.top, openBlockMenuId]);
   const [uploadingAffiliateId, setUploadingAffiliateId] = useState<string | null>(null);
   const [uploadingSalesImageId, setUploadingSalesImageId] = useState<string | null>(null);
   const [uploadingFileId, setUploadingFileId] = useState<string | null>(null);
   const [isQuickProfileOpen, setIsQuickProfileOpen] = useState(false);
   const [quickProfileName, setQuickProfileName] = useState("");
   const [isQuickAvatarUploading, setIsQuickAvatarUploading] = useState(false);
-  const [isQuickAvatarRemoveArmed, setIsQuickAvatarRemoveArmed] = useState(false);
   const quickAvatarInputRef = useRef<HTMLInputElement | null>(null);
+  const [isProfilePhotoOpen, setIsProfilePhotoOpen] = useState(false);
   const [quickAvatarCrop, setQuickAvatarCrop] = useState<{ src: string; fileName: string } | null>(null);
   const [isStoreGuideOpen, setIsStoreGuideOpen] = useState(false);
 
@@ -272,6 +327,7 @@ const LinksEditor = () => {
       const latestProfile = useStore.getState().profile;
       setProfile({ ...latestProfile, avatarUrl });
       closeQuickAvatarCrop();
+      setIsProfilePhotoOpen(false);
     } catch (error) {
       console.error("Quick avatar upload failed:", error);
       alert(isKo ? "이미지 업로드에 실패했습니다." : "Image upload failed.");
@@ -285,6 +341,7 @@ const LinksEditor = () => {
   const handleQuickAvatarRemove = () => {
     const latestProfile = useStore.getState().profile;
     setProfile({ ...latestProfile, avatarUrl: '' });
+    setIsProfilePhotoOpen(false);
   };
 
   const handleStoreEntry = () => {
@@ -328,7 +385,6 @@ const LinksEditor = () => {
 
   // Add / Edit Reservation Schedule Modal State
   const [isAddBlockModalOpen, setIsAddBlockModalOpen] = useState(false);
-  const [isGroupTypeModalOpen, setIsGroupTypeModalOpen] = useState(false);
   const [addBlockTargetCollectionId, setAddBlockTargetCollectionId] = useState<string | null>(null);
   const [quickAddCollectionId, setQuickAddCollectionId] = useState<string | null>(null);
   const [quickAddLinkTitle, setQuickAddLinkTitle] = useState("");
@@ -552,12 +608,13 @@ const LinksEditor = () => {
           }}
         />
         <div
-          className="fixed z-[9999] w-72 rounded-2xl border border-gray-200 bg-white p-2 shadow-2xl"
+          ref={blockMenuRef}
+          className="fixed z-[9999] max-h-[calc(100dvh-24px)] w-72 overflow-y-auto rounded-2xl border border-gray-200 bg-white p-2 shadow-2xl"
           style={blockMenuPosition}
         >
           {blockMenuMode === "actions" ? (
             <>
-              <button
+              {link.type !== "search" && <button
                 type="button"
                 onClick={() => {
                   openBlockEditor(link.id);
@@ -567,7 +624,7 @@ const LinksEditor = () => {
               >
                 <Pencil className="h-4 w-4" />
                 {editLabel}
-              </button>
+              </button>}
               <button
                 type="button"
                 onClick={() => setBlockMenuMode("design")}
@@ -590,14 +647,14 @@ const LinksEditor = () => {
                   : (isKo ? "공개하기" : "Show")}
               </button>
               <div className="my-1 border-t border-gray-100" />
-              <button
+              {link.type !== "search" && <button
                 type="button"
                 onClick={() => duplicateBlock(link)}
                 className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2.5 text-left text-xs font-bold text-gray-700 transition hover:bg-gray-100 hover:text-black"
               >
                 <Copy className="h-4 w-4" />
                 {isKo ? '복제' : 'Duplicate'}
-              </button>
+              </button>}
               <button
                 type="button"
                 onClick={() => requestBlockDelete(link)}
@@ -764,19 +821,20 @@ const LinksEditor = () => {
     closeQuickAddLink();
   };
 
-  const handleAddCollection = (style: "classic" | "image" = "classic") => {
+  // Starts as the simplest layout; the display mode is a normal setting inside
+  // the group now, so there is nothing to decide up front.
+  const handleAddCollection = () => {
     const newCollectionId = `col-${Date.now()}`;
     addCustomLink({
       id: newCollectionId,
       type: "collection",
       blockKind: "collection",
       title: "새 링크 그룹",
-      layout: style === "image" ? "grid" : "list",
-      collectionStyle: style,
-      collectionColumns: style === "image" ? 2 : undefined,
+      layout: "list",
+      collectionStyle: "classic",
       links: [],
     });
-    setCollapsedBlockIds((prev) => ({ ...prev, [newCollectionId]: true }));
+    setCollapsedBlockIds((prev) => ({ ...prev, [newCollectionId]: false }));
   };
 
   const handleSelectBlockType = (blockType: string) => {
@@ -800,6 +858,19 @@ const LinksEditor = () => {
         thumbnailType: "none",
         iconName: "",
       });
+    } else if (blockType === "search") {
+      if (customLinks.some((block) => block.type === "search")) {
+        alert(isKo ? "페이지 내 검색은 한 개만 추가할 수 있어요." : "You can add one page search block.");
+        return;
+      }
+      const searchBlock: CustomLink = {
+        id: `search-${Date.now()}`,
+        type: "search",
+        blockKind: "search",
+        title: isKo ? "페이지 내 검색" : "Search this page",
+        isVisible: true,
+      };
+      reorderLinks([searchBlock, ...customLinks]);
     } else if (blockType === "store") {
       addBlockToTarget({
         id: `store-${Date.now()}`,
@@ -1299,72 +1370,56 @@ const LinksEditor = () => {
               <label htmlFor={`collection-name-${collection.id}`} className="mb-2 block text-xs font-black text-gray-800">그룹명</label>
               <input id={`collection-name-${collection.id}`} type="text" value={collection.title} onChange={(event) => updateCustomLink(collection.id, { title: event.target.value, publicTitle: undefined, hideTitle: false })} className="w-full rounded-xl border border-gray-200 bg-gray-50 px-3 py-2.5 text-xs font-bold text-gray-900 outline-none transition focus:border-gray-400 focus:bg-white focus:ring-3 focus:ring-gray-100" />
             </div>
-            {collectionStyle === "classic" && (
-              <div className="rounded-2xl border border-gray-200 bg-gray-50/70 p-3" data-no-style-editor>
-                <p className="text-xs font-black text-gray-800">링크 표시 방식</p>
-                <div className="mt-3 grid grid-cols-3 gap-2">
-                  {([
-                    { value: "list", label: "한 줄형" },
-                    { value: "grid", label: "그리드" },
-                    { value: "carousel", label: "캐러셀" },
-                  ] as const).map((option) => {
-                    const isSelected = (collection.layout || "list") === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        onClick={() => updateCustomLink(collection.id, { layout: option.value })}
-                        className={clsx(
-                          "flex min-h-20 cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border bg-white px-2 py-3 text-xs font-black transition",
-                          isSelected
-                            ? "border-black text-black shadow-sm ring-1 ring-black"
-                            : "border-gray-200 text-gray-500 hover:border-gray-400 hover:text-gray-800",
-                        )}
-                        aria-label={`${option.label}${option.value === "list" ? "으로" : "로"} 표시`}
-                        aria-pressed={isSelected}
-                      >
-                        {option.value === "list" && (
-                          <span className="flex h-9 w-14 flex-col justify-center gap-1.5">
-                            <span className="h-2 rounded-full bg-current opacity-60" />
-                            <span className="h-2 rounded-full bg-current opacity-35" />
-                          </span>
-                        )}
-                        {option.value === "grid" && (
-                          <span className="grid h-9 w-12 grid-cols-2 gap-1.5">
-                            {Array.from({ length: 4 }).map((_, index) => <span key={index} className="rounded bg-current opacity-50" />)}
-                          </span>
-                        )}
-                        {option.value === "carousel" && (
-                          <span className="flex h-9 w-14 items-center gap-1 overflow-hidden">
-                            <span className="h-8 w-8 shrink-0 rounded bg-current opacity-55" />
-                            <span className="h-8 w-8 shrink-0 rounded bg-current opacity-25" />
-                          </span>
-                        )}
-                        <span>{option.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-            {collectionStyle === "image" && (
-              <div className="rounded-2xl border border-[#171714]/15 bg-[#f4f1e8] p-3" data-no-style-editor>
-                <p className="text-xs font-black text-gray-800">이미지 카드 열 구성</p>
-                <div className="mt-3 grid grid-cols-2 gap-2">
-                  {([2, 3] as const).map((columns) => {
-                    const isSelected = (collection.collectionColumns || 2) === columns;
-                    return (
-                      <button key={columns} type="button" onClick={() => updateCustomLink(collection.id, { collectionColumns: columns, layout: "grid" })} className={clsx("flex min-h-20 cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border bg-white px-3 py-3 text-xs font-black transition", isSelected ? "border-black text-black shadow-sm ring-1 ring-black" : "border-gray-200 text-gray-500 hover:border-gray-400 hover:text-gray-800")} aria-label={`${columns}열로 표시`} aria-pressed={isSelected}>
-                        <span className={clsx("grid h-10 w-14 gap-1", columns === 2 ? "grid-cols-2" : "grid-cols-3")}>
-                          {Array.from({ length: columns }).map((_, index) => <span key={index} className="rounded-md bg-[#ffcf4a]" />)}
+            {/* One list of every way a group can look. The classic/image split
+                used to be picked at creation and could never be changed after,
+                which made a wrong guess cost a delete-and-rebuild. */}
+            <div className="rounded-2xl border border-gray-200 bg-gray-50/70 p-3" data-no-style-editor>
+              <p className="text-xs font-black text-gray-800">링크 표시 방식</p>
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                {COLLECTION_DISPLAY_MODES.map((option) => {
+                  const isSelected = resolveCollectionDisplayMode(collection) === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => updateCustomLink(collection.id, option.patch)}
+                      className={clsx(
+                        "flex min-h-20 cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border bg-white px-2 py-3 text-xs font-black transition",
+                        isSelected
+                          ? "border-black text-black shadow-sm ring-1 ring-black"
+                          : "border-gray-200 text-gray-500 hover:border-gray-400 hover:text-gray-800",
+                      )}
+                      aria-label={`${option.label}으로 표시`}
+                      aria-pressed={isSelected}
+                    >
+                      {option.value === "list" && (
+                        <span className="flex h-9 w-14 flex-col justify-center gap-1.5">
+                          <span className="h-2 rounded-full bg-current opacity-60" />
+                          <span className="h-2 rounded-full bg-current opacity-35" />
                         </span>
-                        <span>{columns}열</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                      )}
+                      {option.value === "grid" && (
+                        <span className="grid h-9 w-12 grid-cols-2 gap-1.5">
+                          {Array.from({ length: 4 }).map((_, index) => <span key={index} className="rounded bg-current opacity-50" />)}
+                        </span>
+                      )}
+                      {option.value === "carousel" && (
+                        <span className="flex h-9 w-14 items-center gap-1 overflow-hidden">
+                          <span className="h-8 w-8 shrink-0 rounded bg-current opacity-55" />
+                          <span className="h-8 w-8 shrink-0 rounded bg-current opacity-25" />
+                        </span>
+                      )}
+                      {(option.value === "image-2" || option.value === "image-3") && (
+                        <span className={clsx("grid h-9 w-14 gap-1", option.value === "image-2" ? "grid-cols-2" : "grid-cols-3")}>
+                          {Array.from({ length: option.value === "image-2" ? 2 : 3 }).map((_, index) => <span key={index} className="rounded-md bg-[#ffcf4a]" />)}
+                        </span>
+                      )}
+                      <span className="text-center leading-tight">{option.label}</span>
+                    </button>
+                  );
+                })}
               </div>
-            )}
+            </div>
             <button
               type="button"
               onClick={() => handleAddLinkToCollection(collection.id)}
@@ -1476,6 +1531,9 @@ const LinksEditor = () => {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              role="switch"
+              aria-checked={link.isVisible !== false}
+              aria-label={link.isVisible !== false ? "후원 블록 공개 중 — 숨기기" : "후원 블록 숨김 중 — 공개하기"}
               onClick={() =>
                 updateCustomLink(link.id, { isVisible: !link.isVisible })
               }
@@ -1759,6 +1817,9 @@ const LinksEditor = () => {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              role="switch"
+              aria-checked={link.isVisible !== false}
+              aria-label={link.isVisible !== false ? "블록 공개 중 — 숨기기" : "블록 숨김 중 — 공개하기"}
               onClick={() =>
                 updateCustomLink(link.id, { isVisible: !link.isVisible })
               }
@@ -1967,6 +2028,9 @@ const LinksEditor = () => {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              role="switch"
+              aria-checked={link.isVisible !== false}
+              aria-label={link.isVisible !== false ? "SNS 공개 중 — 숨기기" : "SNS 숨김 중 — 공개하기"}
               onClick={() =>
                 updateCustomLink(link.id, { isVisible: !link.isVisible })
               }
@@ -2094,6 +2158,30 @@ const LinksEditor = () => {
     );
   };
 
+  const renderSearchCard = (link: CustomLink) => (
+    <div
+      key={link.id}
+      data-testid={`link-card-${link.id}`}
+      className="relative rounded-3xl border border-gray-200 bg-white p-4 font-sans shadow-2xs"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="shrink-0 cursor-grab text-gray-300 transition hover:text-gray-600" title="드래그하여 순서 변경">
+            <GripVertical className="h-4 w-4" />
+          </div>
+          {renderBlockIdentity(link)}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {renderVisibilityControl(link)}
+          {renderBlockActionMenu(link, isKo ? "검색 블록 편집" : "Edit search block")}
+        </div>
+      </div>
+      <p className="mt-3 border-t border-gray-100 pt-3 text-xs font-semibold leading-relaxed text-gray-400">
+        {isKo ? "방문자가 이 페이지의 링크, 그룹, 일정과 상품을 검색합니다." : "Visitors can search links, groups, schedules, and products on this page."}
+      </p>
+    </div>
+  );
+
   const renderReservationCard = (link: CustomLink) => {
     const isCollapsed = isBlockCollapsed(link.id);
 
@@ -2120,6 +2208,54 @@ const LinksEditor = () => {
         schedules: resConfig.schedules.map(s => s.id === schedId ? { ...s, ...updates } : s)
       });
     };
+
+    const upcomingSchedules = resConfig.schedules.filter((schedule) => !isReservationSchedulePast(schedule));
+    const pastSchedules = resConfig.schedules.filter((schedule) => isReservationSchedulePast(schedule));
+    const renderScheduleItem = (sched: ReservationScheduleItem, isPast = false) => (
+      <div
+        key={sched.id}
+        className={clsx(
+          "p-3.5 border rounded-2xl flex items-center justify-between gap-3 shadow-2xs",
+          isPast ? "border-gray-200 bg-gray-50/80" : "border-gray-200 bg-white"
+        )}
+      >
+        <div className="flex items-center gap-3 flex-1 min-w-0">
+          <div className="min-w-0 flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveReservationScheduleLink({ link, editingSchedule: sched })}
+              className="text-xs font-bold text-gray-700 bg-gray-50 hover:bg-amber-50 hover:border-amber-300 border border-gray-200 rounded-xl p-2 text-left cursor-pointer transition flex items-center justify-between group"
+              title="클릭하여 날짜 및 시간 수정하기"
+            >
+              <span className="truncate">
+                {sched.endDate
+                  ? `${sched.startDate}${sched.startHour ? ' (' + sched.startHour + '시)' : ''} ~ ${sched.endDate}${sched.endHour ? ' (' + sched.endHour + '시)' : ''}`
+                  : `${sched.startDate}${sched.startHour ? ' (' + sched.startHour + '시 업로드)' : ''}`}
+              </span>
+              <span className="text-[10px] text-amber-700 font-extrabold opacity-0 group-hover:opacity-100 transition shrink-0 ml-1">
+                ✏️ 수정
+              </span>
+            </button>
+            <input
+              type="text"
+              value={sched.title}
+              onChange={(e) => handleUpdateSchedule(sched.id, { title: e.target.value })}
+              placeholder="일정 설명"
+              className="text-xs font-extrabold text-gray-900 bg-gray-50 focus:bg-white border border-gray-200 focus:border-black rounded-xl p-2 focus:ring-1 focus:ring-black"
+            />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => handleRemoveSchedule(sched.id)}
+          className="p-2 text-gray-400 hover:text-red-600 rounded-xl hover:bg-gray-100 transition cursor-pointer shrink-0"
+          aria-label={`${sched.title || sched.startDate} 일정 삭제`}
+        >
+          <Trash2 className="w-4 h-4" />
+        </button>
+      </div>
+    );
 
     return (
       <div
@@ -2176,48 +2312,23 @@ const LinksEditor = () => {
 
               {/* Schedule Items List */}
               <div className="space-y-2.5">
-                {resConfig.schedules.map((sched) => (
-                  <div
-                    key={sched.id}
-                    className="p-3.5 bg-white border border-gray-200 rounded-2xl flex items-center justify-between gap-3 shadow-2xs"
-                  >
-                    <div className="flex items-center gap-3 flex-1 min-w-0">
-                      {/* Time Range (Clickable to open Edit Modal) & Title Input */}
-                      <div className="min-w-0 flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setActiveReservationScheduleLink({ link, editingSchedule: sched })}
-                          className="text-xs font-bold text-gray-700 bg-gray-50 hover:bg-amber-50 hover:border-amber-300 border border-gray-200 rounded-xl p-2 text-left cursor-pointer transition flex items-center justify-between group"
-                          title="클릭하여 날짜 및 시간 수정하기"
-                        >
-                          <span className="truncate">
-                            {sched.endDate
-                              ? `${sched.startDate}${sched.startHour ? ' (' + sched.startHour + '시)' : ''} ~ ${sched.endDate}${sched.endHour ? ' (' + sched.endHour + '시)' : ''}`
-                              : `${sched.startDate}${sched.startHour ? ' (' + sched.startHour + '시 업로드)' : ''}`}
-                          </span>
-                          <span className="text-[10px] text-amber-700 font-extrabold opacity-0 group-hover:opacity-100 transition shrink-0 ml-1">
-                            ✏️ 수정
-                          </span>
-                        </button>
-                        <input
-                          type="text"
-                          value={sched.title}
-                          onChange={(e) => handleUpdateSchedule(sched.id, { title: e.target.value })}
-                          placeholder="일정 설명"
-                          className="text-xs font-extrabold text-gray-900 bg-gray-50 focus:bg-white border border-gray-200 focus:border-black rounded-xl p-2 focus:ring-1 focus:ring-black"
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveSchedule(sched.id)}
-                      className="p-2 text-gray-400 hover:text-red-600 rounded-xl hover:bg-gray-100 transition cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                {upcomingSchedules.map((schedule) => renderScheduleItem(schedule))}
+                {upcomingSchedules.length === 0 && (
+                  <div className="rounded-2xl border border-dashed border-gray-200 bg-gray-50 px-4 py-5 text-center text-xs font-bold text-gray-400">
+                    예정된 일정이 없어요
                   </div>
-                ))}
+                )}
+                {pastSchedules.length > 0 && (
+                  <details data-no-style-editor className="group overflow-hidden rounded-2xl border border-gray-200 bg-gray-50/70">
+                    <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-xs font-extrabold text-gray-600">
+                      <span>지난 일정 {pastSchedules.length}개</span>
+                      <ChevronDown className="h-4 w-4 transition-transform group-open:rotate-180" />
+                    </summary>
+                    <div className="space-y-2.5 border-t border-gray-200 p-3">
+                      {pastSchedules.map((schedule) => renderScheduleItem(schedule, true))}
+                    </div>
+                  </details>
+                )}
               </div>
             </div>
 
@@ -3203,58 +3314,21 @@ const LinksEditor = () => {
       <div className="admin-link-profile space-y-4 py-1">
         <div className="grid grid-cols-[minmax(0,1fr)_52px] gap-2 sm:grid-cols-2 sm:gap-3">
         <div className="flex min-w-0 items-center justify-between gap-4 rounded-3xl border border-gray-200 bg-white p-3 shadow-xs">
-          {/* The remove control has to live outside the change button -- a button
-              cannot be nested inside another button. */}
+          {/* Editing and removing both live in the enlarged photo screen now, so
+              the small avatar only needs a hover affordance. */}
           <div className="relative flex shrink-0">
             <button
               type="button"
-              onClick={() => quickAvatarInputRef.current?.click()}
+              onClick={() => setIsProfilePhotoOpen(true)}
               disabled={isQuickAvatarUploading}
               className="group relative flex shrink-0 cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-60"
-              aria-label={isKo ? "프로필 이미지 변경" : "Change profile image"}
+              aria-label={isKo ? "프로필 사진 편집" : "Edit profile photo"}
             >
               <span className="admin-link-profile-avatar relative flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-full border border-gray-200 bg-gray-100 shadow-xs">
                 {profile.avatarUrl && <img src={profile.avatarUrl} alt="Avatar" className="h-full w-full rounded-full object-cover" />}
                 <span className="absolute inset-0 flex items-center justify-center bg-black/35 text-white opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100"><Pencil className="h-5 w-5" /></span>
               </span>
-              <span className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full border-2 border-white bg-black text-white"><Pencil className="h-2.5 w-2.5" /></span>
             </button>
-            {profile.avatarUrl && !isQuickAvatarRemoveArmed && (
-              <button
-                type="button"
-                onClick={() => setIsQuickAvatarRemoveArmed(true)}
-                disabled={isQuickAvatarUploading}
-                className="absolute -right-0.5 -top-0.5 z-10 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border-2 border-white bg-gray-500 text-white shadow-xs transition hover:bg-red-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-1 disabled:cursor-wait disabled:opacity-60"
-                aria-label={isKo ? "프로필 이미지 삭제" : "Remove profile image"}
-              >
-                <X className="h-2.5 w-2.5" />
-              </button>
-            )}
-
-            {/* Confirmed in the page, not via window.confirm: in-app webviews
-                suppress that dialog and the click would silently do nothing. */}
-            {isQuickAvatarRemoveArmed && (
-              <div className="absolute left-0 top-[calc(100%+6px)] z-30 flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-red-50 px-2.5 py-1.5 shadow-md">
-                <span className="text-[11px] font-bold text-red-700">{isKo ? "정말 삭제할까요?" : "Remove this image?"}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsQuickAvatarRemoveArmed(false);
-                    handleQuickAvatarRemove();
-                  }}
-                  className="cursor-pointer rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-black text-white transition hover:bg-red-700"
-                >
-                  {isKo ? "삭제" : "Remove"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsQuickAvatarRemoveArmed(false)}
-                  className="cursor-pointer rounded-lg px-2 py-1 text-[11px] font-bold text-gray-500 transition hover:text-gray-800"
-                >
-                  {isKo ? "취소" : "Cancel"}
-                </button>
-              </div>
-            )}
           </div>
           <input ref={quickAvatarInputRef} type="file" accept="image/*" onChange={handleQuickAvatarSelect} className="sr-only" />
 
@@ -3370,7 +3444,7 @@ const LinksEditor = () => {
       {/* Action Pill Buttons Row (Add + Expand All / Collapse All) */}
       <div className="admin-link-actions flex items-center gap-2.5">
         <button
-          onClick={() => setIsGroupTypeModalOpen(true)}
+          onClick={handleAddCollection}
           className="flex-1 flex items-center justify-center gap-2 py-3.5 px-5 bg-gray-100 hover:bg-gray-200 text-gray-900 rounded-full font-bold text-sm transition cursor-pointer"
         >
           <Folder className="w-4 h-4" />
@@ -3401,6 +3475,7 @@ const LinksEditor = () => {
           renderSales={renderSalesCard}
           renderAffiliateProduct={renderAffiliateProductCard}
           renderMap={renderMapCard}
+          renderSearch={renderSearchCard}
           onBlockSelect={focusPreviewBlock}
         />
       </div>
@@ -3409,7 +3484,7 @@ const LinksEditor = () => {
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setIsGroupTypeModalOpen(true)}
+            onClick={handleAddCollection}
             className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-gray-100 px-5 py-4 text-sm font-black text-gray-900 transition hover:bg-gray-200"
           >
             <Folder className="h-4 w-4" />
@@ -3466,28 +3541,6 @@ const LinksEditor = () => {
             setActiveProductToEdit(null);
           }}
         />
-      )}
-
-      {isGroupTypeModalOpen && createPortal(
-        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]">
-          <div className="w-full max-w-lg rounded-3xl border border-gray-200 bg-white p-6 shadow-2xl">
-            <div className="flex items-start justify-between gap-4">
-              <div><h2 className="text-xl font-black tracking-tight text-gray-950">그룹 유형 선택</h2><p className="mt-1 text-xs font-semibold text-gray-500">링크를 보여줄 기본 방식을 선택해 주세요.</p></div>
-              <button type="button" onClick={() => setIsGroupTypeModalOpen(false)} className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full bg-gray-100 text-gray-500 transition hover:bg-gray-200 hover:text-black" aria-label="그룹 유형 선택 닫기"><X className="h-4 w-4" /></button>
-            </div>
-            <div className="mt-6 grid grid-cols-2 gap-3">
-              <button type="button" onClick={() => { handleAddCollection("classic"); setIsGroupTypeModalOpen(false); }} className="flex min-h-40 cursor-pointer flex-col items-center justify-center gap-4 rounded-3xl border border-gray-200 bg-white p-5 transition hover:border-black hover:shadow-md">
-                <span className="flex h-14 w-full items-center gap-2 rounded-full bg-gray-100 px-4"><span className="h-9 w-9 rounded-full bg-white shadow-sm" /><span className="h-2 flex-1 rounded-full bg-gray-300" /></span>
-                <span><strong className="block text-sm font-black text-gray-950">기본형</strong><span className="mt-1 block text-[10px] font-semibold text-gray-500">링크를 목록으로 표시</span></span>
-              </button>
-              <button type="button" onClick={() => { handleAddCollection("image"); setIsGroupTypeModalOpen(false); }} className="flex min-h-40 cursor-pointer flex-col items-center justify-center gap-4 rounded-3xl border border-gray-200 bg-white p-5 transition hover:border-black hover:shadow-md">
-                <span className="grid h-20 w-full grid-cols-2 gap-2"><span className="rounded-xl bg-[#d9ff67]" /><span className="rounded-xl bg-[#ffcf4a]" /></span>
-                <span><strong className="block text-sm font-black text-gray-950">이미지형</strong><span className="mt-1 block text-[10px] font-semibold text-gray-500">이미지 카드로 표시</span></span>
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body,
       )}
 
       {quickAddCollectionId && createPortal(
@@ -3647,6 +3700,16 @@ const LinksEditor = () => {
           }}
         />
       )}
+
+      <ProfilePhotoModal
+        isOpen={isProfilePhotoOpen && !quickAvatarCrop}
+        avatarUrl={profile.avatarUrl}
+        isBusy={isQuickAvatarUploading}
+        isKo={isKo}
+        onClose={() => setIsProfilePhotoOpen(false)}
+        onPickImage={() => quickAvatarInputRef.current?.click()}
+        onRemoveImage={handleQuickAvatarRemove}
+      />
 
       {quickAvatarCrop && (
         <ProfileImageCropModal

@@ -105,6 +105,36 @@ export interface SiteAdminMetrics {
   planBreakdown: {basic: number; standard: number; premium: number};
 }
 
+export interface AdminClientErrorDiagnostic {
+  id: string;
+  signature: string;
+  day: string;
+  kind: string;
+  name: string;
+  message: string;
+  stack: string;
+  componentStack: string;
+  route: string;
+  release: string;
+  count: number;
+  lastSeenAt: string | null;
+}
+
+export interface AdminCspDiagnostic {
+  id: string;
+  day: string;
+  documentUrl: string;
+  blockedUrl: string;
+  sourceFile: string;
+  effectiveDirective: string;
+  disposition: string;
+  statusCode: number;
+  lineNumber: number;
+  columnNumber: number;
+  count: number;
+  lastSeenAt: string | null;
+}
+
 export const checkBetaAccess = async (): Promise<BetaAccessResult> => {
   const callable = httpsCallable<undefined, BetaAccessResult>(functions, 'checkBetaAccess');
   return (await callable()).data;
@@ -137,6 +167,14 @@ export const completeEmailSignup = async (input: {
 
 export const getSiteAdminDashboard = async () => {
   const callable = httpsCallable<undefined, {members: BetaMember[]; invites: BetaInvite[]; metrics: SiteAdminMetrics}>(functions, 'getSiteAdminDashboard');
+  return (await callable()).data;
+};
+
+export const getSiteAdminDiagnostics = async () => {
+  const callable = httpsCallable<undefined, {
+    clientErrors: AdminClientErrorDiagnostic[];
+    cspViolations: AdminCspDiagnostic[];
+  }>(functions, 'getSiteAdminDiagnostics');
   return (await callable()).data;
 };
 

@@ -23,6 +23,7 @@ import {
 import { FaInstagram } from 'react-icons/fa';
 import { InstagramDmRuleCreateWizardModal } from './InstagramDmRuleCreateWizardModal';
 import clsx from 'clsx';
+import { confirmInPage } from '../../utils/confirmInPage';
 
 interface InstagramDmWizardModalProps {
   isOpen: boolean;
@@ -66,6 +67,7 @@ export const InstagramDmWizardModal: React.FC<InstagramDmWizardModalProps> = ({
   };
 
   const handleStep3To4 = () => {
+    if (!/^\d{6}$/.test(verificationCode)) return;
     setWizardStep(4);
   };
 
@@ -84,8 +86,8 @@ export const InstagramDmWizardModal: React.FC<InstagramDmWizardModalProps> = ({
     }
   };
 
-  const handleUnlinkAccount = () => {
-    if (confirm('정말로 인스타그램 계정 연동을 해제하시겠습니까?')) {
+  const handleUnlinkAccount = async () => {
+    if (await confirmInPage('정말로 인스타그램 계정 연동을 해제하시겠습니까?', { confirmLabel: '연동 해제' })) {
       state.setInstagramAccount(null);
       setIsAccountDropdownOpen(false);
       setWizardStep(1);
@@ -508,10 +510,6 @@ export const InstagramDmWizardModal: React.FC<InstagramDmWizardModalProps> = ({
                   />
                 </div>
 
-                <div className="p-3 bg-blue-50 rounded-2xl border border-blue-100 text-[11px] text-blue-700 font-semibold leading-relaxed">
-                  💡 <b>테스트 안내:</b> 실제로 SMS 문자를 기다리실 필요 없이 아무 6자리 숫자를 입력하거나 바로 <b>[Continue]</b> 버튼을 누르시면 다음 <b>[권한 허용]</b> 단계로 진행됩니다!
-                </div>
-
                 <label className="flex items-center gap-2.5 cursor-pointer text-xs font-bold text-gray-700">
                   <input
                     type="checkbox"
@@ -525,18 +523,10 @@ export const InstagramDmWizardModal: React.FC<InstagramDmWizardModalProps> = ({
                 <div className="space-y-2 pt-2">
                   <button
                     onClick={handleStep3To4}
+                    disabled={!/^\d{6}$/.test(verificationCode)}
                     className="w-full py-3.5 bg-[#4285F4] hover:bg-[#3367D6] text-white font-extrabold text-sm rounded-full shadow-md transition cursor-pointer"
                   >
                     Continue
-                  </button>
-                  <button
-                    onClick={() => {
-                      setVerificationCode('123456');
-                      alert('인증 코드(123456)가 테스트용으로 자동 입력되었습니다.');
-                    }}
-                    className="w-full py-3 bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 font-bold text-xs rounded-full transition cursor-pointer"
-                  >
-                    Try another way (테스트 코드 자동입력)
                   </button>
                 </div>
               </div>

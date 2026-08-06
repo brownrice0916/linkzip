@@ -1,4 +1,5 @@
 import React from 'react';
+import { reportClientError } from '../services/clientErrorService';
 
 interface AppErrorBoundaryState {
   hasError: boolean;
@@ -13,6 +14,7 @@ class AppErrorBoundary extends React.Component<React.PropsWithChildren, AppError
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('Unhandled application error', error, info);
+    reportClientError('react', error, info.componentStack);
   }
 
   render() {

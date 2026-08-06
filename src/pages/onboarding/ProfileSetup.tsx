@@ -6,11 +6,15 @@ import { saveUserData } from '../../services/userService';
 import { uploadPublicImage } from '../../services/storageService';
 import { clearOnboardingSurvey, readOnboardingSurvey } from '../../domain/onboardingSurvey';
 
+const getErrorMessage = (error: unknown) =>
+  error instanceof Error ? error.message : '알 수 없는 오류가 발생했습니다.';
+
 const ProfileSetup = () => {
   const navigate = useNavigate();
   const { profile, setProfile, user, templateType, templateValue, socialLinks, customLinks } = useStore();
   const [isSaving, setIsSaving] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
@@ -21,23 +25,26 @@ const ProfileSetup = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!user?.uid) {
-      alert("로그인이 필요합니다.");
+      setErrorMessage('프로필 사진을 업로드하려면 로그인이 필요합니다.');
+      e.target.value = '';
       return;
     }
-    
+
+    setErrorMessage('');
     setIsUploading(true);
     try {
       const downloadURL = await uploadPublicImage(`avatars/${user.uid}`, file);
       setProfile({ ...profile, avatarUrl: downloadURL });
     } catch (error) {
       console.error("Upload failed:", error);
-      alert(`업로드 에러: ${(error as any).message}\n\nFirebase Console > Storage > Rules 탭에서 읽기/쓰기 권한이 허용되어 있는지 확인해주세요.`);
+      setErrorMessage(`프로필 사진 업로드에 실패했습니다. ${getErrorMessage(error)}`);
     } finally {
       setIsUploading(false);
     }
   };
 
   const handleFinish = async () => {
+    setErrorMessage('');
     setIsSaving(true);
     try {
       // Save to Firebase if user is logged in
@@ -54,7 +61,7 @@ const ProfileSetup = () => {
       navigate('/admin');
     } catch (error) {
       console.error("Error saving data:", error);
-      alert(`데이터 저장 실패: ${(error as any).message}\n\nFirestore Database가 생성되었는지, 그리고 Rules(규칙)가 올바른지 확인해주세요.`);
+      setErrorMessage(`프로필 저장에 실패했습니다. ${getErrorMessage(error)}`);
     } finally {
       setIsSaving(false);
     }
@@ -76,29 +83,44 @@ const ProfileSetup = () => {
         <div className="space-y-6">
           
           <div className="flex flex-col items-center mb-6">
-            <div className="relative w-24 h-24 rounded-full bg-gray-100 border-2 border-dashed border-gray-300 flex items-center justify-center overflow-hidden mb-4 group cursor-pointer transition-colors hover:bg-gray-50">
+            <label
+              htmlFor="profile-avatar"
+              className="relative w-24 h-24 rounded-full bg-gray-100 border-2 border-dashed border-gray-300 flex items-center justify-center overflow-hidden mb-4 group cursor-pointer transition-colors hover:bg-gray-50 focus-within:ring-2 focus-within:ring-indigo-500 focus-within:ring-offset-2"
+            >
               {profile.avatarUrl ? (
-                <img src={profile.avatarUrl} alt="Avatar" className="w-full h-full object-cover group-hover:opacity-50 transition-opacity" />
+                <img src={profile.avatarUrl} alt="현재 프로필 사진" className="w-full h-full object-cover group-hover:opacity-50 transition-opacity" />
               ) : (
-                <User className="w-10 h-10 text-gray-400 group-hover:opacity-50 transition-opacity" />
+                <User className="w-10 h-10 text-gray-400 group-hover:opacity-50 transition-opacity" aria-hidden="true" />
               )}
               <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/20">
-                <UploadCloud className="w-8 h-8 text-white" />
+                <UploadCloud className="w-8 h-8 text-white" aria-hidden="true" />
               </div>
-              <input 
-                type="file" 
-                accept="image/*" 
-                onChange={handleImageUpload} 
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" 
-                disabled={isUploading} 
+              <input
+                id="profile-avatar"
+                type="file"
+                accept="image/*"
+                onChange={handleImageUpload}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                aria-label="프로필 사진 선택"
+                disabled={isUploading}
               />
-            </div>
-            {isUploading && <p className="text-sm text-indigo-600 font-medium">업로드 중...</p>}
+            </label>
+            {isUploading && <p role="status" aria-live="polite" className="text-sm text-indigo-600 font-medium">업로드 중...</p>}
             {!isUploading && <p className="text-xs text-gray-500">프로필 사진 업로드 (클릭)</p>}
           </div>
 
+          {errorMessage && (
+            <div
+              role="alert"
+              aria-live="assertive"
+              className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+            >
+              {errorMessage}
+            </div>
+          )}
+
           <div className="space-y-1">
-            <label className="block text-sm font-medium text-gray-700 flex items-center">
+            <label htmlFor="profile-username" className="block text-sm font-medium text-gray-700 flex items-center">
               <User className="w-4 h-4 mr-2 text-gray-400" /> Username (URL)
             </label>
             <div className="flex rounded-md shadow-sm mt-1">
@@ -106,6 +128,7 @@ const ProfileSetup = () => {
                 {window.location.host}/
               </span>
               <input
+                id="profile-username"
                 type="text"
                 name="username"
                 value={profile.username}
@@ -117,10 +140,11 @@ const ProfileSetup = () => {
           </div>
 
           <div className="space-y-1">
-            <label className="block text-sm font-medium text-gray-700 flex items-center">
+            <label htmlFor="profile-name" className="block text-sm font-medium text-gray-700 flex items-center">
               <User className="w-4 h-4 mr-2 text-gray-400" /> Display Name
             </label>
             <input
+              id="profile-name"
               type="text"
               name="name"
               value={profile.name}
@@ -131,10 +155,11 @@ const ProfileSetup = () => {
           </div>
 
           <div className="space-y-1">
-            <label className="block text-sm font-medium text-gray-700 flex items-center">
+            <label htmlFor="profile-bio" className="block text-sm font-medium text-gray-700 flex items-center">
               <FileText className="w-4 h-4 mr-2 text-gray-400" /> Bio
             </label>
             <textarea
+              id="profile-bio"
               name="bio"
               value={profile.bio}
               onChange={handleChange}
@@ -150,12 +175,14 @@ const ProfileSetup = () => {
 
         <div className="flex justify-between pt-8 border-t border-gray-100">
           <button
+            type="button"
             onClick={handleBack}
             className="px-6 py-3 border border-gray-300 text-base font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 transition-colors"
           >
             Back
           </button>
           <button
+            type="button"
             onClick={handleFinish}
             disabled={isSaving}
             className="inline-flex items-center px-6 py-3 border border-transparent text-base font-medium rounded-md shadow-sm text-white bg-green-600 hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 transition-colors disabled:opacity-50"

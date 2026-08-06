@@ -1,6 +1,37 @@
 import { ANONYMOUS, loadTossPayments } from '@tosspayments/tosspayments-sdk';
 
 const DEVELOPMENT_TOSS_CLIENT_KEY = 'test_ck_ex6BJGQOVDxl0a9zMvDOVW4w2zNb';
+const PENDING_TOSS_PAYMENT_KEY = 'linkzip_pending_toss_payment';
+
+export interface PendingTossPayment {
+  orderId: string;
+  orderName: string;
+  amount: number;
+  paymentKind: 'sales' | 'donation' | 'membership';
+  targetUsername: string;
+  startedAt: string;
+}
+
+export function getPendingTossPayment(): PendingTossPayment | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(PENDING_TOSS_PAYMENT_KEY) || 'null') as PendingTossPayment | null;
+    if (!parsed?.orderId || !Number.isSafeInteger(parsed.amount) || parsed.amount < 1) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingTossPayment(orderId?: string): void {
+  if (typeof window === 'undefined') return;
+  if (orderId && getPendingTossPayment()?.orderId !== orderId) return;
+  window.localStorage.removeItem(PENDING_TOSS_PAYMENT_KEY);
+}
+
+export function isTossPaymentAvailable(): boolean {
+  return Boolean(import.meta.env.VITE_TOSS_CLIENT_KEY?.trim()) || import.meta.env.DEV;
+}
 
 function getTossClientKey(): string {
   const configuredKey = import.meta.env.VITE_TOSS_CLIENT_KEY?.trim();
@@ -31,6 +62,15 @@ export async function requestTossPayment(request: TossPaymentRequest): Promise<v
   const paymentPath = request.paymentKind === 'donation'
     ? '/payment/donation'
     : request.paymentKind === 'membership' ? '/payment/plan' : '/payment';
+
+  window.localStorage.setItem(PENDING_TOSS_PAYMENT_KEY, JSON.stringify({
+    orderId: request.orderId,
+    orderName: request.orderName,
+    amount: request.amount,
+    paymentKind: request.paymentKind || 'sales',
+    targetUsername: request.targetUsername || '',
+    startedAt: new Date().toISOString(),
+  } satisfies PendingTossPayment));
 
   await payment.requestPayment({
     method: 'CARD',

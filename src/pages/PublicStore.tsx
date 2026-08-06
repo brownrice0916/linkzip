@@ -18,12 +18,6 @@ const toStoreData = (resolved: ResolvedUser): StoreData => ({
   customLinks: resolved.data.customLinks || [],
 });
 
-const normalizeExternalUrl = (value: string) => {
-  const trimmed = value.trim();
-  if (!trimmed) return '';
-  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-};
-
 const normalizeStoreAccent = (value?: string) => !value || value.toLowerCase() === '#ceff4f'
   ? '#374151'
   : value;
@@ -150,9 +144,8 @@ const PublicStore = () => {
             {visibleProducts.map((item, index) => {
               const price = item.product.discountPrice ?? item.product.price;
               const soldOut = item.product.stock === 0;
-              const externalUrl = normalizeExternalUrl(item.externalPurchaseUrl || '');
               return (
-                <button key={item.key} type="button" disabled={soldOut} onClick={() => externalUrl ? window.open(externalUrl, '_blank', 'noopener,noreferrer') : setSelected(item)} className={`group cursor-pointer overflow-hidden rounded-[1.5rem] bg-white text-left transition hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-60 sm:rounded-[2rem] ${cardStyle === 'bold' ? 'border-2 border-black shadow-[4px_4px_0_#171714]' : cardStyle === 'outlined' ? 'border-2 border-black' : 'border border-black/10 shadow-[0_12px_35px_rgba(15,23,42,0.10)]'}`}>
+                <button key={item.key} type="button" disabled={soldOut} onClick={() => setSelected(item)} className={`group cursor-pointer overflow-hidden rounded-[1.5rem] bg-white text-left transition hover:-translate-y-1 disabled:cursor-not-allowed disabled:opacity-60 sm:rounded-[2rem] ${cardStyle === 'bold' ? 'border-2 border-black shadow-[4px_4px_0_#171714]' : cardStyle === 'outlined' ? 'border-2 border-black' : 'border border-black/10 shadow-[0_12px_35px_rgba(15,23,42,0.10)]'}`}>
                   <div className="relative aspect-square overflow-hidden bg-[#ece8df]">
                     {item.image ? <img src={item.image} alt="" loading={index < 4 ? 'eager' : 'lazy'} className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]" /> : <div className="flex h-full items-center justify-center" style={{ background: `radial-gradient(circle at top left, ${accentColor}35, transparent 58%), linear-gradient(135deg,#f8f8f6,#e5e7eb)` }}><ShoppingBag className="h-10 w-10" /></div>}
                     <span className="absolute left-3 top-3 flex items-center gap-1 rounded-full border border-black bg-white px-2 py-1 text-[10px] font-black">{item.salesType === 'digital_file' ? <Download className="h-3 w-3" /> : <Package className="h-3 w-3" />}{item.salesType === 'digital_file' ? '디지털' : '배송 상품'}</span>

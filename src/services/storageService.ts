@@ -38,6 +38,23 @@ export async function uploadPublicImage(pathPrefix: string, file: File): Promise
   return getDownloadURL(snapshot.ref);
 }
 
+export const MAX_BACKGROUND_VIDEO_BYTES = 15 * 1024 * 1024;
+
+export async function uploadPublicBackgroundVideo(uid: string, file: File): Promise<string> {
+  if (!['video/mp4', 'video/webm'].includes(file.type)) {
+    throw new Error('배경 영상은 MP4 또는 WebM 파일만 업로드할 수 있습니다.');
+  }
+  if (file.size > MAX_BACKGROUND_VIDEO_BYTES) {
+    throw new Error('배경 영상은 15MB 이하만 업로드할 수 있습니다.');
+  }
+  const path = `profile-backgrounds/${uid}/videos/${Date.now()}_${safeFileName(file.name)}`;
+  const snapshot = await uploadBytes(ref(storage, path), file, {
+    contentType: file.type,
+    cacheControl: 'public,max-age=31536000,immutable',
+  });
+  return getDownloadURL(snapshot.ref);
+}
+
 export interface PublicFileUploadResult {
   url: string;
   path: string;
@@ -145,7 +162,9 @@ export async function uploadPrivateDigitalProductFile(uid: string, file: File): 
 }
 
 export async function deleteOwnedProfileImage(url: string | undefined, uid: string, stillUsedUrls: Set<string>): Promise<void> {
-  if (!url || stillUsedUrls.has(url) || !url.includes('firebasestorage.googleapis.com') || !url.includes(encodeURIComponent(`profiles/${uid}/`))) return;
+  const isOwnedProfileAsset = url?.includes(encodeURIComponent(`profiles/${uid}/`))
+    || url?.includes(encodeURIComponent(`profile-backgrounds/${uid}/`));
+  if (!url || stillUsedUrls.has(url) || !url.includes('firebasestorage.googleapis.com') || !isOwnedProfileAsset) return;
   try {
     await deleteObject(ref(storage, url));
   } catch (error) {

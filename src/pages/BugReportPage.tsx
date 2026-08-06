@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useStore } from "../store/useStore";
 import { uploadPublicImage } from "../services/storageService";
+import { confirmInPage } from "../utils/confirmInPage";
 import {
   deleteBugReport,
   deleteBugReportReply,
@@ -154,7 +155,7 @@ const BugReportReplies: React.FC<{
 
   const removeReply = async (reply: BugReportReplyRecord) => {
     if (!userId || reply.uid !== userId || deletingReplyId) return;
-    if (!window.confirm("이 답글을 삭제할까요?")) return;
+    if (!await confirmInPage("이 답글을 삭제할까요?", { confirmLabel: "답글 삭제" })) return;
     setDeletingReplyId(reply.id);
     try {
       await deleteBugReportReply(reportId, reply.id);

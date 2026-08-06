@@ -1,19 +1,22 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  ArrowLeft, CalendarClock, Check, ChevronRight, Clipboard,
+  ArrowLeft, Bug, CalendarClock, Check, ChevronRight, Clipboard,
   CreditCard, ExternalLink, FileStack, Gift, KeyRound, LayoutDashboard,
   Mail, MessageCircle, PackageCheck, Plus, RefreshCw, Search, ShieldCheck, Ticket,
-  UserCheck, UserRound, UserX, Users, WalletCards, X,
+  ShieldAlert, UserCheck, UserRound, UserX, Users, WalletCards, X,
 } from 'lucide-react';
 import {
   betaErrorMessage,
   createBetaInviteCode,
   getSiteAdminDashboard,
+  getSiteAdminDiagnostics,
   setBetaInviteStatus,
   setBetaMemberStatus,
   type BetaInvite,
   type BetaMember,
+  type AdminClientErrorDiagnostic,
+  type AdminCspDiagnostic,
   type SiteAdminMetrics,
 } from '../services/betaAccessService';
 import {
@@ -21,8 +24,9 @@ import {
   manageBankTransferOrder,
   type BankTransferOrderSummary,
 } from '../services/commerceService';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 
-type AdminTab = 'overview' | 'members' | 'beta';
+type AdminTab = 'overview' | 'members' | 'beta' | 'diagnostics';
 type PlanFilter = 'all' | 'basic' | 'standard' | 'premium';
 type StatusFilter = 'all' | 'active' | 'disabled';
 
@@ -83,20 +87,42 @@ const SiteAdmin: React.FC = () => {
   const [createdCode, setCreatedCode] = useState('');
   const [workingId, setWorkingId] = useState('');
   const [membershipTransfers, setMembershipTransfers] = useState<BankTransferOrderSummary[]>([]);
+  const [clientErrors, setClientErrors] = useState<AdminClientErrorDiagnostic[]>([]);
+  const [cspViolations, setCspViolations] = useState<AdminCspDiagnostic[]>([]);
+  const [diagnosticsError, setDiagnosticsError] = useState('');
+  const memberDialogRef = useRef<HTMLElement>(null);
+  const inviteDialogRef = useRef<HTMLElement>(null);
+  const closeMemberDialog = useCallback(() => setSelectedMember(null), []);
+  const closeInviteDialog = useCallback(() => setIsCreateOpen(false), []);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
+    setDiagnosticsError('');
     try {
-      const [data, transfers] = await Promise.all([
+      const [dashboardResult, transfersResult, diagnosticsResult] = await Promise.allSettled([
         getSiteAdminDashboard(),
         listBankTransferOrders(true),
+        getSiteAdminDiagnostics(),
       ]);
+      if (dashboardResult.status === 'rejected') throw dashboardResult.reason;
+
+      const data = dashboardResult.value;
       const nextMembers = data.members || [];
       setMembers(nextMembers);
       setInvites(data.invites || []);
       setMetrics({ ...EMPTY_METRICS, ...(data.metrics || {}) });
-      setMembershipTransfers(transfers.filter((order) => order.kind === 'membership'));
+      if (transfersResult.status === 'fulfilled') {
+        setMembershipTransfers(transfersResult.value.filter((order) => order.kind === 'membership'));
+      } else {
+        setError('운영 현황은 불러왔지만 계좌이체 주문을 불러오지 못했습니다. 잠시 후 새로고침해주세요.');
+      }
+      if (diagnosticsResult.status === 'fulfilled') {
+        setClientErrors(diagnosticsResult.value.clientErrors || []);
+        setCspViolations(diagnosticsResult.value.cspViolations || []);
+      } else {
+        setDiagnosticsError('진단 보고서를 불러오지 못했습니다. 다른 관리자 기능은 정상적으로 사용할 수 있습니다.');
+      }
       setSelectedMember((current) => current ? nextMembers.find((member) => member.uid === current.uid) || null : null);
     } catch (loadError) {
       setError(betaErrorMessage(loadError));
@@ -107,21 +133,8 @@ const SiteAdmin: React.FC = () => {
 
   useEffect(() => { void load(); }, [load]);
 
-  useEffect(() => {
-    if (!selectedMember && !isCreateOpen) return undefined;
-    const previousOverflow = document.body.style.overflow;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      setSelectedMember(null);
-      setIsCreateOpen(false);
-    };
-    document.body.style.overflow = 'hidden';
-    window.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.body.style.overflow = previousOverflow;
-      window.removeEventListener('keydown', closeOnEscape);
-    };
-  }, [isCreateOpen, selectedMember]);
+  useModalFocusTrap(Boolean(selectedMember), memberDialogRef, closeMemberDialog);
+  useModalFocusTrap(isCreateOpen, inviteDialogRef, closeInviteDialog);
 
   const activeMembers = members.filter((member) => !isMemberDisabled(member)).length;
   const betaMembers = members.filter((member) => member.betaStatus === 'active' || member.betaStatus === 'legacy').length;
@@ -180,6 +193,7 @@ const SiteAdmin: React.FC = () => {
     { id: 'overview', label: '운영 요약', icon: LayoutDashboard },
     { id: 'members', label: '가입자 관리', icon: Users, count: members.length },
     { id: 'beta', label: '베타 초대', icon: Ticket, count: activeInvites },
+    { id: 'diagnostics', label: '오류 진단', icon: Bug, count: clientErrors.length + cspViolations.length },
   ];
 
   return <div className="min-h-screen bg-[#f5f6f8] text-slate-950">
@@ -276,10 +290,34 @@ const SiteAdmin: React.FC = () => {
             {!loading && invites.length === 0 && <p className="col-span-full rounded-3xl border border-dashed border-slate-300 py-14 text-center text-sm font-semibold text-slate-400">만든 초대코드가 없습니다.</p>}
           </section>
         </>}
+
+        {tab === 'diagnostics' && <>
+          <section className="flex flex-wrap items-end gap-3"><div><h2 className="text-2xl font-black">오류 진단</h2><p className="mt-1 text-sm font-medium text-slate-500">최근 클라이언트 오류와 CSP 위반을 확인합니다. 보고서는 최대 50건씩 표시됩니다.</p></div><span className="ml-auto rounded-full bg-white px-4 py-2 text-xs font-black shadow-sm">오류 {clientErrors.length} · CSP {cspViolations.length}</span></section>
+
+          {diagnosticsError && <div role="alert" aria-live="polite" className="flex flex-wrap items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-bold text-amber-900"><ShieldAlert className="h-4 w-4 shrink-0" /><span className="min-w-0 flex-1">{diagnosticsError}</span><button type="button" onClick={() => void load()} disabled={loading} className="cursor-pointer rounded-full border border-amber-300 bg-white px-3 py-1.5 text-xs font-black disabled:opacity-50">다시 시도</button></div>}
+
+          <section className="grid gap-5 xl:grid-cols-2">
+            <article className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex items-center gap-3 border-b border-slate-100 p-5"><span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-red-50 text-red-600"><Bug className="h-5 w-5" /></span><div><h3 className="font-black">클라이언트 오류</h3><p className="text-[11px] font-semibold text-slate-400">동일 오류는 발생 횟수로 합쳐집니다.</p></div></div>
+              <div className="max-h-[720px] divide-y divide-slate-100 overflow-y-auto">
+                {clientErrors.map((report) => <details key={report.id} className="group p-5 open:bg-slate-50"><summary className="cursor-pointer list-none"><div className="flex items-start gap-3"><span className="mt-0.5 rounded-full bg-red-100 px-2.5 py-1 text-[10px] font-black text-red-700">{report.count}회</span><div className="min-w-0 flex-1"><p className="break-words text-sm font-black">{report.name || 'Error'}: {report.message || '메시지 없음'}</p><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-bold text-slate-400"><span>{report.route || '/unknown'}</span><span>{report.release || 'unknown'}</span><time>{formatDate(report.lastSeenAt)}</time></div></div><ChevronRight className="h-4 w-4 shrink-0 text-slate-300 transition group-open:rotate-90" /></div></summary><div className="mt-4 space-y-3 border-t border-slate-200 pt-4"><p className="font-mono text-[10px] font-bold text-slate-400">서명 {report.signature || report.id}</p>{report.stack && <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-2xl bg-slate-950 p-4 text-[10px] leading-relaxed text-slate-200">{report.stack}</pre>}{report.componentStack && <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-2xl bg-slate-100 p-4 text-[10px] leading-relaxed text-slate-600">{report.componentStack}</pre>}</div></details>)}
+                {!loading && clientErrors.length === 0 && <p className="py-14 text-center text-sm font-semibold text-slate-400">수집된 클라이언트 오류가 없습니다.</p>}
+              </div>
+            </article>
+
+            <article className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex items-center gap-3 border-b border-slate-100 p-5"><span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-amber-50 text-amber-700"><ShieldAlert className="h-5 w-5" /></span><div><h3 className="font-black">CSP 위반</h3><p className="text-[11px] font-semibold text-slate-400">정책 강제 전 차단 대상을 검토합니다.</p></div></div>
+              <div className="max-h-[720px] divide-y divide-slate-100 overflow-y-auto">
+                {cspViolations.map((report) => <details key={report.id} className="group p-5 open:bg-slate-50"><summary className="cursor-pointer list-none"><div className="flex items-start gap-3"><span className="mt-0.5 rounded-full bg-amber-100 px-2.5 py-1 text-[10px] font-black text-amber-800">{report.count}회</span><div className="min-w-0 flex-1"><p className="break-words text-sm font-black">{report.effectiveDirective || 'unknown'}</p><p className="mt-1 break-all text-xs font-semibold text-slate-500">{report.blockedUrl || '차단 URL 없음'}</p><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-bold text-slate-400"><span>{report.disposition || 'unknown'}</span><time>{formatDate(report.lastSeenAt)}</time></div></div><ChevronRight className="h-4 w-4 shrink-0 text-slate-300 transition group-open:rotate-90" /></div></summary><dl className="mt-4 space-y-2 border-t border-slate-200 pt-4 text-[11px]"><div><dt className="font-black text-slate-400">문서</dt><dd className="mt-1 break-all font-semibold">{report.documentUrl || '-'}</dd></div><div><dt className="font-black text-slate-400">소스</dt><dd className="mt-1 break-all font-semibold">{report.sourceFile || '-'}{report.lineNumber ? `:${report.lineNumber}:${report.columnNumber}` : ''}</dd></div><div><dt className="font-black text-slate-400">HTTP 상태</dt><dd className="mt-1 font-semibold">{report.statusCode || '-'}</dd></div></dl></details>)}
+                {!loading && cspViolations.length === 0 && <p className="py-14 text-center text-sm font-semibold text-slate-400">수집된 CSP 위반이 없습니다.</p>}
+              </div>
+            </article>
+          </section>
+        </>}
       </main>
     </div>
 
-    {selectedMember && <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm" onClick={() => setSelectedMember(null)}><aside role="dialog" aria-modal="true" aria-label="가입자 상세" className="ml-auto h-full w-full max-w-xl overflow-y-auto bg-white shadow-2xl" onClick={(event) => event.stopPropagation()}>
+    {selectedMember && <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm" onClick={closeMemberDialog}><aside ref={memberDialogRef} role="dialog" aria-modal="true" aria-label="가입자 상세" tabIndex={-1} className="ml-auto h-full w-full max-w-xl overflow-y-auto bg-white shadow-2xl" onClick={(event) => event.stopPropagation()}>
       <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-slate-200 bg-white/95 px-5 py-4 backdrop-blur"><div className="min-w-0 flex-1"><p className="text-[10px] font-black text-[#ff5f35]">가입자 상세</p><h2 className="truncate text-xl font-black">{selectedMember.displayName || selectedMember.username || '이름 없음'}</h2></div><button type="button" aria-label="가입자 상세 닫기" onClick={() => setSelectedMember(null)} className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full hover:bg-slate-100"><X className="h-5 w-5" /></button></div>
       <div className="space-y-5 p-5">
         <section className="flex items-center gap-4 rounded-3xl bg-slate-950 p-5 text-white"><div className="h-14 w-14 shrink-0 overflow-hidden rounded-full bg-white/10">{selectedMember.photoURL ? <img src={selectedMember.photoURL} alt="" className="h-full w-full object-cover" /> : <div className="flex h-full items-center justify-center text-xl font-black">{(selectedMember.displayName || selectedMember.email || '?')[0]}</div>}</div><div className="min-w-0 flex-1"><p className="truncate text-sm font-black">{selectedMember.email || '이메일 없음'}</p><p className="mt-1 text-xs text-slate-400">{selectedMember.uid}</p><div className="mt-3 flex flex-wrap gap-2"><span className={`rounded-full px-2.5 py-1 text-[10px] font-black ${planClass(selectedMember.membershipPlan)}`}>{planLabel(selectedMember.membershipPlan)}</span><span className="rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-black">{betaLabel(selectedMember.betaStatus)}</span>{selectedMember.emailVerified && <span className="rounded-full bg-emerald-500/20 px-2.5 py-1 text-[10px] font-black text-emerald-300">이메일 인증</span>}</div></div></section>
@@ -305,7 +343,7 @@ const SiteAdmin: React.FC = () => {
       </div>
     </aside></div>}
 
-    {isCreateOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm" onClick={() => setIsCreateOpen(false)}><section role="dialog" aria-modal="true" aria-labelledby="create-invite-title" className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between"><h2 id="create-invite-title" className="text-xl font-black">초대코드 만들기</h2><button type="button" aria-label="초대코드 창 닫기" onClick={() => setIsCreateOpen(false)} className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full hover:bg-slate-100"><X className="h-5 w-5" /></button></div>{createdCode ? <div className="mt-6"><div className="rounded-2xl bg-emerald-50 p-5 text-center"><Check className="mx-auto h-7 w-7 text-emerald-600" /><p className="mt-2 text-xs font-bold text-emerald-700">초대코드가 생성되었습니다.</p><code className="mt-3 block text-xl font-black tracking-wider">{createdCode}</code></div><button type="button" onClick={() => navigator.clipboard.writeText(createdCode)} className="mt-4 flex w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-black py-3.5 text-sm font-black text-white"><Clipboard className="h-4 w-4" /> 코드 복사</button></div> : <div className="mt-6 space-y-4"><label className="block text-xs font-black text-slate-600">용도<input value={label} onChange={(event) => setLabel(event.target.value)} className="mt-2 w-full rounded-2xl border border-slate-200 px-4 py-3 text-sm outline-none focus:border-black" /></label><label className="block text-xs font-black text-slate-600">사용 가능 인원<input type="number" min="1" max="1000" value={maxUses} onChange={(event) => setMaxUses(Math.max(1, Number(event.target.value)))} className="mt-2 w-full rounded-2xl border border-slate-200 px-4 py-3 text-sm outline-none focus:border-black" /></label><label className="block text-xs font-black text-slate-600">만료일 (선택)<input type="date" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} className="mt-2 w-full rounded-2xl border border-slate-200 px-4 py-3 text-sm outline-none focus:border-black" /></label><button type="button" onClick={() => void handleCreate()} disabled={workingId === 'create'} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-black py-3.5 text-sm font-black text-white disabled:opacity-50"><Plus className="h-4 w-4" /> 생성하기</button></div>}</section></div>}
+    {isCreateOpen && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm" onClick={closeInviteDialog}><section ref={inviteDialogRef} role="dialog" aria-modal="true" aria-labelledby="create-invite-title" tabIndex={-1} className="w-full max-w-md rounded-3xl bg-white p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="flex items-center justify-between"><h2 id="create-invite-title" className="text-xl font-black">초대코드 만들기</h2><button type="button" aria-label="초대코드 창 닫기" onClick={closeInviteDialog} className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full hover:bg-slate-100"><X className="h-5 w-5" /></button></div>{createdCode ? <div className="mt-6"><div className="rounded-2xl bg-emerald-50 p-5 text-center"><Check className="mx-auto h-7 w-7 text-emerald-600" /><p className="mt-2 text-xs font-bold text-emerald-700">초대코드가 생성되었습니다.</p><code className="mt-3 block text-xl font-black tracking-wider">{createdCode}</code></div><button type="button" onClick={() => navigator.clipboard.writeText(createdCode)} className="mt-4 flex w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-black py-3.5 text-sm font-black text-white"><Clipboard className="h-4 w-4" /> 코드 복사</button></div> : <div className="mt-6 space-y-4"><label className="block text-xs font-black text-slate-600">용도<input value={label} onChange={(event) => setLabel(event.target.value)} className="mt-2 w-full rounded-2xl border border-slate-200 px-4 py-3 text-sm outline-none focus:border-black" /></label><label className="block text-xs font-black text-slate-600">사용 가능 인원<input type="number" min="1" max="1000" value={maxUses} onChange={(event) => setMaxUses(Math.max(1, Number(event.target.value)))} className="mt-2 w-full rounded-2xl border border-slate-200 px-4 py-3 text-sm outline-none focus:border-black" /></label><label className="block text-xs font-black text-slate-600">만료일 (선택)<input type="date" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} className="mt-2 w-full rounded-2xl border border-slate-200 px-4 py-3 text-sm outline-none focus:border-black" /></label><button type="button" onClick={() => void handleCreate()} disabled={workingId === 'create'} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-black py-3.5 text-sm font-black text-white disabled:opacity-50"><Plus className="h-4 w-4" /> 생성하기</button></div>}</section></div>}
   </div>;
 };
 

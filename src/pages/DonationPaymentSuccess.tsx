@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, LoaderCircle, XCircle } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { parseTossPaymentCallback } from '../domain/paymentCallback';
 import {
   confirmTossDonationPayment,
   type TossDonationConfirmation,
 } from '../services/commerceService';
+import { clearPendingTossPayment } from '../services/tossPaymentService';
 
 export default function DonationPaymentSuccess() {
   const [params] = useSearchParams();
@@ -13,15 +15,16 @@ export default function DonationPaymentSuccess() {
   const profile = params.get('profile') || '';
 
   useEffect(() => {
-    const paymentKey = params.get('paymentKey') || '';
-    const orderId = params.get('orderId') || '';
-    const amount = Number(params.get('amount'));
-    if (!paymentKey || !orderId || !Number.isSafeInteger(amount) || amount <= 0) {
+    const callback = parseTossPaymentCallback(params, 'donation');
+    if (!callback) {
       setError('후원 결제 승인 정보가 올바르지 않습니다.');
       return;
     }
-    void confirmTossDonationPayment(paymentKey, orderId, amount)
-      .then(setResult)
+    void confirmTossDonationPayment(callback.paymentKey, callback.orderId, callback.amount)
+      .then((confirmation) => {
+        clearPendingTossPayment(callback.orderId);
+        setResult(confirmation);
+      })
       .catch((reason) => setError(reason instanceof Error ? reason.message : '후원 결제 승인에 실패했습니다.'));
   }, [params]);
 

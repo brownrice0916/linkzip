@@ -294,7 +294,9 @@ type EntitlementWorkspace = {
   design?: {
     fontFamily?: string;
     titleFontFamily?: string;
+    backgroundStyle?: string;
     backgroundImageUrl?: string;
+    backgroundVideoUrl?: string;
     stickers?: Array<{ value?: string; animated?: boolean }>;
   };
   customLinks?: EntitlementLink[];
@@ -354,9 +356,17 @@ export const validateWorkspacesForPlan = (
       return '히어로·배너 레이아웃은 스탠다드 플랜부터 저장할 수 있습니다.';
     }
     if (!limits.canUseAdvancedDesign) {
+      if (workspace.design?.backgroundStyle === 'pattern'
+        && workspace.design.backgroundStyle !== previousWorkspace.design?.backgroundStyle) {
+        return '벽지 배경은 스탠다드 플랜부터 저장할 수 있습니다.';
+      }
       if (workspace.design?.backgroundImageUrl
         && workspace.design.backgroundImageUrl !== previousWorkspace.design?.backgroundImageUrl) {
         return '직접 업로드한 배경 이미지는 스탠다드 플랜부터 저장할 수 있습니다.';
+      }
+      if (workspace.design?.backgroundVideoUrl
+        && workspace.design.backgroundVideoUrl !== previousWorkspace.design?.backgroundVideoUrl) {
+        return '배경 영상은 스탠다드 플랜부터 저장할 수 있습니다.';
       }
       const premiumFontChanged = (
         isPremiumDesignFont(workspace.design?.fontFamily)

@@ -1,5 +1,14 @@
 # LinkZip Firebase Functions
 
+## CSP violation reports
+
+`reportCspViolation` accepts legacy CSP reports and Reporting API batches at
+`https://linkzip.kr/api/security/csp-report`. It strips URL credentials, query
+strings, fragments, source samples, referrers, and raw IP addresses before
+aggregating daily records in `cspViolationReports`. Configure Firestore TTL for
+the `expiresAt` field on that collection. See `docs/csp-reporting.md` for the
+rollout and enforcement checklist.
+
 ## Marketplace seller settlement gate
 
 Private-beta seller types:
@@ -14,6 +23,11 @@ Store and profile-product Toss payments remain disabled until the payment contra
 ```text
 platformSettings/payment.marketplaceSellerSettlementEnabled = true
 ```
+
+Localhost may create non-charging Toss sandbox orders while this flag is off,
+but only when `TOSS_SECRET_KEY` is a `test_` key. The frontend
+`VITE_TOSS_CLIENT_KEY` must be the matching client key from the same key pair.
+Live keys never bypass the marketplace settlement gate.
 
 Manual seller approval is required per user. An approved seller can use a verified seller-owned bank account; this is not LinkZip holding and redistributing sale proceeds. Toss checkout remains disabled until the marketplace payout/KYC contract is confirmed and the flag above is enabled. Unapproved sellers are limited to external purchase links.
 

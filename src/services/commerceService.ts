@@ -1,13 +1,22 @@
 import {
   collection,
+  documentId,
+  getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
+  startAfter,
   updateDoc,
   doc,
   where,
+  type DocumentData,
+  type QueryDocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
+import { createE2EOrder, isE2ERuntime } from '../lib/e2eRuntime';
+import { SALES_ORDER_PAGE_SIZE, sliceSalesOrderPage } from '../domain/salesOrderPagination';
 
 export interface BankTransferInstructions {
   bankName: string;
@@ -55,7 +64,12 @@ export interface SalesOrder {
   paymentProvider?: 'toss' | 'bank_transfer';
   depositorName?: string;
   paymentMethod?: string;
+  platformFeePercent?: number;
+  platformFeeAmount?: number;
+  sellerNetAmount?: number;
   paidAt?: string | null;
+  refundedAmount?: number;
+  refundStatus?: 'partially_refunded' | 'refunded';
   createdAt: { seconds?: number } | null;
 }
 
@@ -91,6 +105,7 @@ export async function createSalesOrder(
   ownerUid: string,
   order: Omit<SalesOrder, 'id' | 'orderNumber' | 'buyerContactNormalized' | 'status' | 'fulfillmentStatus' | 'carrier' | 'trackingNumber' | 'createdAt'>,
 ): Promise<PaymentOrderResult> {
+  if (isE2ERuntime) return createE2EOrder(order);
   const endpoint = import.meta.env.VITE_TOSS_ORDER_CREATE_URL
     || 'https://asia-northeast3-profilelinks-d81ec.cloudfunctions.net/createTossSalesOrder';
   const response = await fetch(endpoint, {
@@ -177,19 +192,58 @@ export async function confirmTossSalesPayment(
   return payload as TossPaymentConfirmation;
 }
 
-export function subscribeToSalesOrders(
+export async function refundTossPayment(
+  orderNumber: string,
+  amount?: number,
+  reason = '고객 요청 환불',
+): Promise<{orderNumber: string; status: string; refundedAmount: number; remainingAmount: number}> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('로그인이 필요합니다.');
+  const endpoint = import.meta.env.VITE_TOSS_REFUND_URL
+    || 'https://asia-northeast3-profilelinks-d81ec.cloudfunctions.net/refundTossPayment';
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${await user.getIdToken()}`,
+    },
+    body: JSON.stringify({ orderNumber, ...(amount === undefined ? {} : { amount }), reason }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof payload?.message === 'string' ? payload.message : '환불을 완료하지 못했습니다.');
+  return payload;
+}
+
+export type SalesOrderPageCursor = QueryDocumentSnapshot<DocumentData>;
+
+export interface SalesOrderPage {
+  orders: SalesOrder[];
+  cursor: SalesOrderPageCursor | null;
+  hasMore: boolean;
+}
+
+export async function fetchSalesOrdersPage(
   ownerUid: string,
-  onOrders: (orders: SalesOrder[]) => void,
-  onError: (error: Error) => void,
-): Unsubscribe {
-  return onSnapshot(query(salesOrdersCollection(ownerUid)), (snapshot) => {
-    const orders = snapshot.docs.map((item) => ({
+  targetUsername: string,
+  cursor?: SalesOrderPageCursor | null,
+): Promise<SalesOrderPage> {
+  const constraints = [
+    where('targetUsername', '==', targetUsername),
+    orderBy('createdAt', 'desc'),
+    orderBy(documentId(), 'desc'),
+    ...(cursor ? [startAfter(cursor)] : []),
+    limit(SALES_ORDER_PAGE_SIZE + 1),
+  ];
+  const snapshot = await getDocs(query(salesOrdersCollection(ownerUid), ...constraints));
+  const page = sliceSalesOrderPage(snapshot.docs);
+  return {
+    orders: page.items.map((item) => ({
       id: item.id,
       ...item.data(),
-    })) as SalesOrder[];
-    orders.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-    onOrders(orders);
-  }, onError);
+    })) as SalesOrder[],
+    cursor: page.items.at(-1) || null,
+    hasMore: page.hasMore,
+  };
 }
 
 export async function updateSalesOrderStatus(

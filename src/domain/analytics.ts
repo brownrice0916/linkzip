@@ -9,6 +9,24 @@ export type DailyAnalyticsItem = {
   linkClicks?: Record<string, number>;
 };
 
+export const ANALYTICS_PAGE_SIZE = 30;
+
+export const normalizeAnalyticsDateRange = (startDate: string, endDate: string) => ({
+  startDate: startDate <= endDate ? startDate : endDate,
+  endDate: startDate <= endDate ? endDate : startDate,
+});
+
+export const sliceAnalyticsPage = <T>(items: T[]) => ({
+  items: items.slice(0, ANALYTICS_PAGE_SIZE),
+  hasMore: items.length > ANALYTICS_PAGE_SIZE,
+});
+
+export const mergeAnalyticsPages = <T extends DailyAnalyticsItem>(current: T[], incoming: T[]) => {
+  const byDate = new Map(current.map((item) => [item.date, item]));
+  incoming.forEach((item) => byDate.set(item.date, item));
+  return [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+};
+
 export const toLocalDateKey = (date: Date) =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
@@ -53,6 +71,9 @@ export const sumLinkClicks = (items: DailyAnalyticsItem[]) =>
     });
     return totals;
   }, {});
+
+export const formatCtr = (clicks: number, views: number) =>
+  views > 0 ? ((clicks / views) * 100).toFixed(1) : '0.0';
 
 export const shouldRecordAnalytics = (
   hostname = typeof window !== 'undefined' ? window.location.hostname : '',

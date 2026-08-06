@@ -123,17 +123,9 @@ service cloud.firestore {
       }
 
       match /anonymous_messages/{messageId} {
-        allow create: if request.resource.data.keys().hasOnly([
-            'blockId', 'targetUsername', 'content', 'isRead', 'createdAt'
-          ])
-          && request.resource.data.blockId is string
-          && request.resource.data.targetUsername is string
-          && request.resource.data.content is string
-          && request.resource.data.content.size() > 0
-          && request.resource.data.content.size() <= 1000
-          && request.resource.data.isRead == false
-          && exists(/databases/$(database)/documents/usernames/$(request.resource.data.targetUsername))
-          && get(/databases/$(database)/documents/usernames/$(request.resource.data.targetUsername)).data.uid == uid;
+        // Public writes go through submitAnonymousMessage so the server can
+        // verify the live block and enforce per-IP abuse limits.
+        allow create: if false;
         allow read, update, delete: if isOwner(uid);
       }
 
@@ -278,66 +270,24 @@ service cloud.firestore {
 
     match /analytics/{uid} {
       allow read: if isOwner(uid);
-      allow create: if request.resource.data.pageViews == 1;
-      allow update: if isOwner(uid) || (
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pageViews'])
-        && request.resource.data.pageViews == resource.data.pageViews + 1
-      );
+      // Public counters are updated by recordPublicAnalytics. Only the owner
+      // can write directly (for example when resetting their own analytics).
+      allow create, update: if isOwner(uid);
 
       match /daily/{date} {
-        allow read, delete: if isOwner(uid);
-        allow create: if request.resource.data.date == date
-          && ((request.resource.data.views == 1 && request.resource.data.clicks == 0)
-            || (request.resource.data.views == 0
-              && request.resource.data.clicks == 1
-              && request.resource.data.linkClicks is map
-              && request.resource.data.linkClicks.size() == 1));
-        allow update: if isOwner(uid) || (
-          request.resource.data.date == resource.data.date
-          && ((request.resource.data.views == resource.data.views + 1
-              && request.resource.data.clicks == resource.data.clicks)
-            || (request.resource.data.clicks == resource.data.clicks + 1
-              && request.resource.data.views == resource.data.views
-              && request.resource.data.linkClicks is map
-              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clicks', 'linkClicks'])))
-        );
+        allow read, create, update, delete: if isOwner(uid);
       }
 
       match /links/{linkId} {
-        allow read, delete: if isOwner(uid);
-        allow create: if request.resource.data.linkId == linkId
-          && request.resource.data.clicks == 1;
-        allow update: if isOwner(uid) || (
-          request.resource.data.linkId == resource.data.linkId
-          && request.resource.data.clicks == resource.data.clicks + 1
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['clicks', 'updatedAt'])
-        );
+        allow read, create, update, delete: if isOwner(uid);
       }
     }
 
     match /guestbooks/{entryId} {
       allow read: if true;
-      allow create: if request.resource.data.keys().hasOnly([
-        'targetUsername', 'targetOwnerUid', 'authorName', 'authorUid', 'content',
-        'isSecret', 'likes', 'isHidden', 'hasEditPassword', 'createdAt'
-      ])
-        && request.resource.data.targetUsername is string
-        && request.resource.data.targetOwnerUid is string
-        && exists(/databases/$(database)/documents/usernames/$(request.resource.data.targetUsername))
-        && get(/databases/$(database)/documents/usernames/$(request.resource.data.targetUsername)).data.uid == request.resource.data.targetOwnerUid
-        && request.resource.data.authorName is string
-        && request.resource.data.authorName.size() <= 50
-        && request.resource.data.content is string
-        && request.resource.data.content.size() > 0
-        && request.resource.data.content.size() <= 1000
-        && request.resource.data.likes == 0
-        && request.resource.data.isHidden == false
-        && ((signedIn()
-            && request.resource.data.authorUid == request.auth.uid
-            && request.resource.data.hasEditPassword == false)
-          || (!signedIn()
-            && request.resource.data.authorUid == null
-            && request.resource.data.hasEditPassword == true));
+      // New entries go through submitGuestbookEntry for profile validation,
+      // trusted author identity and abuse throttling.
+      allow create: if false;
       allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'authorName', 'content', 'isSecret', 'isHidden', 'updatedAt', 'editChallengeId'
         ])
@@ -373,13 +323,7 @@ service cloud.firestore {
 
     match /guestbookSecrets/{entryId} {
       allow read: if false;
-      allow create: if !signedIn()
-        && request.resource.data.keys().hasOnly(['targetUsername', 'passwordHash', 'createdAt'])
-        && request.resource.data.targetUsername is string
-        && request.resource.data.passwordHash is string
-        && request.resource.data.passwordHash.size() == 64
-        && getAfter(/databases/$(database)/documents/guestbooks/$(entryId)).data.targetUsername == request.resource.data.targetUsername
-        && getAfter(/databases/$(database)/documents/guestbooks/$(entryId)).data.hasEditPassword == true;
+      allow create: if false;
       allow update: if false;
       allow delete: if ownsUsername(resource.data.targetUsername)
         || (getAfter(/databases/$(database)/documents/guestbookDeleteChallenges/$(entryId)).data.targetUsername == resource.data.targetUsername
@@ -421,13 +365,7 @@ service cloud.firestore {
 
     match /guestbookReplySecrets/{replyId} {
       allow read: if false;
-      allow create: if !signedIn()
-        && request.resource.data.keys().hasOnly(['targetUsername', 'passwordHash', 'createdAt'])
-        && request.resource.data.targetUsername is string
-        && request.resource.data.passwordHash is string
-        && request.resource.data.passwordHash.size() == 64
-        && getAfter(/databases/$(database)/documents/guestbookReplies/$(replyId)).data.targetUsername == request.resource.data.targetUsername
-        && getAfter(/databases/$(database)/documents/guestbookReplies/$(replyId)).data.hasEditPassword == true;
+      allow create: if false;
       allow update: if false;
       allow delete: if ownsUsername(resource.data.targetUsername)
         || (getAfter(/databases/$(database)/documents/guestbookReplyDeleteChallenges/$(replyId)).data.targetUsername == resource.data.targetUsername
@@ -469,24 +407,9 @@ service cloud.firestore {
 
     match /guestbookReplies/{replyId} {
       allow read: if true;
-      allow create: if request.resource.data.keys().hasOnly([
-        'entryId', 'targetUsername', 'authorUid', 'authorPhotoUrl', 'authorName',
-        'content', 'hasEditPassword', 'createdAt'
-      ])
-        && request.resource.data.entryId is string
-        && request.resource.data.targetUsername is string
-        && request.resource.data.authorName is string
-        && request.resource.data.authorName.size() <= 50
-        && ((signedIn()
-            && request.resource.data.authorUid == request.auth.uid
-            && request.resource.data.hasEditPassword == false)
-          || (!signedIn()
-            && request.resource.data.authorUid == null
-            && request.resource.data.hasEditPassword == true))
-        && (request.resource.data.authorPhotoUrl == null || request.resource.data.authorPhotoUrl is string)
-        && request.resource.data.content is string
-        && request.resource.data.content.size() > 0
-        && request.resource.data.content.size() <= 1000;
+      // New replies go through submitGuestbookReply for parent/profile
+      // validation, trusted author identity and abuse throttling.
+      allow create: if false;
       allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'authorUid', 'authorPhotoUrl', 'authorName', 'content', 'updatedAt', 'editChallengeId'
         ])

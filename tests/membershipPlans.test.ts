@@ -82,11 +82,19 @@ test('keeps Pretendard and Inter free but gates newly selected premium fonts', (
 test('previews uploaded backgrounds but only saves new ones on paid plans', () => {
   const previous = [{id: 'one', design: {fontFamily: 'Inter'}}];
   const withBackground = [{id: 'one', design: {fontFamily: 'Inter', backgroundImageUrl: 'https://example.com/background.webp'}}];
+  const withVideo = [{id: 'one', design: {fontFamily: 'Inter', backgroundVideoUrl: 'https://example.com/background.mp4'}}];
+  const withWallpaper = [{id: 'one', design: {fontFamily: 'Inter', backgroundStyle: 'pattern'}}];
 
   assert.match(validateWorkspacesForPlan(withBackground, 'basic', previous) || '', /배경 이미지/);
   assert.equal(validateWorkspacesForPlan(withBackground, 'standard', previous), null);
   assert.equal(validateWorkspacesForPlan(withBackground, 'premium', previous), null);
   assert.equal(validateWorkspacesForPlan(withBackground, 'basic', withBackground), null);
+  assert.match(validateWorkspacesForPlan(withVideo, 'basic', previous) || '', /배경 영상/);
+  assert.equal(validateWorkspacesForPlan(withVideo, 'standard', previous), null);
+  assert.equal(validateWorkspacesForPlan(withVideo, 'basic', withVideo), null);
+  assert.match(validateWorkspacesForPlan(withWallpaper, 'basic', previous) || '', /벽지 배경/);
+  assert.equal(validateWorkspacesForPlan(withWallpaper, 'standard', previous), null);
+  assert.equal(validateWorkspacesForPlan(withWallpaper, 'basic', withWallpaper), null);
 });
 
 test('allows multiple static stickers but gates newly added animated stickers', () => {

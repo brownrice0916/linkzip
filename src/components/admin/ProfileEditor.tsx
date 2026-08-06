@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useStore } from '../../store/useStore';
-import { FileText, UploadCloud, Image as ImageIcon, Type, Palette, Plus, Check, X, Zap } from 'lucide-react';
+import { FileText, UploadCloud, Image as ImageIcon, Type, Palette, Plus, Check, Pencil, Zap } from 'lucide-react';
 import { uploadPublicImage } from '../../services/storageService';
 import clsx from 'clsx';
 import { entitlementsForPlan, isAdvancedProfileLayout } from '../../domain/membershipPlans';
 import { GiphyPicker } from './GiphyPicker';
 import { ColorPickerPopover } from './ColorPickerPopover';
+import { ProfilePhotoModal } from './ProfilePhotoModal';
+import { ProfileImageCropModal } from './ProfileImageCropModal';
 
 const layouts = [
   { id: 'classic', label: 'Classic', desc: 'Standard circular avatar' },
@@ -30,23 +32,59 @@ const ProfileEditor = () => {
   const entitlements = entitlementsForPlan(membershipPlan);
   const [uploadingField, setUploadingField] = useState<'avatar' | 'banner' | 'logo' | null>(null);
   const [showBannerGifPicker, setShowBannerGifPicker] = useState(false);
-  const [isAvatarRemoveArmed, setIsAvatarRemoveArmed] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const [isProfilePhotoOpen, setIsProfilePhotoOpen] = useState(false);
+  const [avatarCrop, setAvatarCrop] = useState<{ src: string; fileName: string } | null>(null);
 
   const activeLayout = profile.profileLayout || 'classic';
   const activeTitleStyle = profile.titleStyle || 'text';
+  const heroImageFit = profile.heroImageFit || 'contain';
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
     setProfile({ ...profile, [name]: value });
   };
 
-  // Clearing the URL is the whole job -- the manual save already removes any
-  // profile image no workspace still points at, so the stored file goes with it.
-  const handleRemoveImage = (field: 'avatarUrl' | 'bannerUrl' | 'logoUrl') => {
-    setProfile({ ...profile, [field]: '' });
+  const handleAvatarSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!user?.uid) {
+      alert(isKo ? '로그인이 필요합니다.' : 'Please sign in.');
+      return;
+    }
+    setAvatarCrop({ src: URL.createObjectURL(file), fileName: file.name });
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, field: 'avatarUrl' | 'bannerUrl' | 'logoUrl') => {
+  const closeAvatarCrop = () => {
+    setAvatarCrop((current) => {
+      if (current?.src.startsWith('blob:')) URL.revokeObjectURL(current.src);
+      return null;
+    });
+  };
+
+  const handleAvatarUpload = async (file: File) => {
+    if (!user?.uid) return;
+    setUploadingField('avatar');
+    try {
+      const avatarUrl = await uploadPublicImage(`profiles/${user.uid}/avatarUrl`, file);
+      setProfile({ ...useStore.getState().profile, avatarUrl });
+      closeAvatarCrop();
+      setIsProfilePhotoOpen(false);
+    } catch (error) {
+      console.error('Avatar upload failed:', error);
+      alert(isKo ? '프로필 이미지 업로드에 실패했습니다.' : 'Failed to upload the profile image.');
+    } finally {
+      setUploadingField(null);
+    }
+  };
+
+  const handleAvatarRemove = () => {
+    setProfile({ ...useStore.getState().profile, avatarUrl: '' });
+    setIsProfilePhotoOpen(false);
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, field: 'bannerUrl' | 'logoUrl') => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!user?.uid) {
@@ -54,7 +92,7 @@ const ProfileEditor = () => {
       return;
     }
 
-    const fieldName = field === 'avatarUrl' ? 'avatar' : field === 'bannerUrl' ? 'banner' : 'logo';
+    const fieldName = field === 'bannerUrl' ? 'banner' : 'logo';
     setUploadingField(fieldName);
 
     try {
@@ -69,6 +107,7 @@ const ProfileEditor = () => {
   };
 
   return (
+    <>
     <div className="space-y-8 animate-fade-in pb-20 font-sans">
       
       <div className="space-y-8 rounded-[24px] bg-white p-6">
@@ -123,17 +162,24 @@ const ProfileEditor = () => {
                       // Hero puts the photo across the full width and fades it
                       // into the background -- there is no avatar circle, so
                       // drawing one here misrepresented the layout.
-                      <div className="w-full h-full rounded-xl overflow-hidden shadow-xs">
+                      <div
+                        className="relative w-full h-full rounded-xl overflow-hidden bg-black/5 shadow-xs"
+                        style={{
+                          WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,1) 45%, rgba(0,0,0,0) 98%)',
+                          maskImage: 'linear-gradient(to bottom, rgba(0,0,0,1) 45%, rgba(0,0,0,0) 98%)',
+                        }}
+                      >
                         {profile.avatarUrl ? (
-                          <img
-                            src={profile.avatarUrl}
-                            alt="Avatar"
-                            className="w-full h-full object-cover"
-                            style={{
-                              WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,1) 45%, rgba(0,0,0,0) 98%)',
-                              maskImage: 'linear-gradient(to bottom, rgba(0,0,0,1) 45%, rgba(0,0,0,0) 98%)',
-                            }}
-                          />
+                          <>
+                            {heroImageFit === 'contain' && (
+                              <img src={profile.avatarUrl} alt="" aria-hidden="true" className="absolute inset-0 h-full w-full scale-110 object-cover opacity-45 blur-lg" />
+                            )}
+                            <img
+                              src={profile.avatarUrl}
+                              alt="Avatar"
+                              className={clsx('relative z-10 h-full w-full', heroImageFit === 'contain' ? 'object-contain' : 'object-cover')}
+                            />
+                          </>
                         ) : (
                           <div className="w-full h-full bg-gradient-to-b from-rose-500 via-rose-400 to-transparent" />
                         )}
@@ -142,7 +188,9 @@ const ProfileEditor = () => {
 
                     {l.id === 'banner' && (
                       <div className="w-full h-full flex flex-col items-center justify-center relative overflow-hidden rounded-lg">
-                        <div className="w-full h-12 bg-rose-500 absolute top-0" />
+                        <div className="absolute top-0 h-12 w-full overflow-hidden bg-rose-500">
+                          {profile.bannerUrl && <img src={profile.bannerUrl} alt="Banner" className="h-full w-full object-cover" />}
+                        </div>
                         <div className="w-9 h-9 rounded-full bg-white z-10 border-2 border-white/60 shadow-sm overflow-hidden mt-4">
                           {profile.avatarUrl && <img src={profile.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />}
                         </div>
@@ -164,68 +212,61 @@ const ProfileEditor = () => {
           <div className="grid grid-cols-1 items-center gap-4 sm:grid-cols-[150px_minmax(0,1fr)] sm:gap-8">
             <h3 className="text-sm font-bold text-gray-900">{isKo ? '프로필 이미지' : 'Profile image'}</h3>
 
-            <div className="ml-auto relative w-16 h-16">
-              <div className="relative w-16 h-16 rounded-2xl bg-gray-100 border-2 border-dashed border-gray-300 flex items-center justify-center overflow-hidden group cursor-pointer hover:border-gray-400 transition-colors">
-                {profile.avatarUrl ? (
-                  <img src={profile.avatarUrl} alt="Avatar" className="w-full h-full object-cover group-hover:opacity-60 transition-opacity" />
-                ) : (
-                  <Plus className="w-6 h-6 text-gray-400" />
-                )}
-                <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 bg-black/20 transition-opacity">
-                  <Plus className="w-6 h-6 text-white" />
-                </div>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={(e) => handleFileUpload(e, 'avatarUrl')}
-                  className="absolute inset-0 opacity-0 cursor-pointer"
-                  disabled={uploadingField === 'avatar'}
-                />
-              </div>
-
-              {/* Above the file input, which covers the box edge to edge -- a
-                  lower stacking order here would just open the picker. */}
-              {profile.avatarUrl && !isAvatarRemoveArmed && (
-                <button
-                  type="button"
-                  onClick={() => setIsAvatarRemoveArmed(true)}
-                  className="absolute -top-1.5 -right-1.5 z-20 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border-2 border-white bg-gray-500 text-white shadow-xs transition hover:bg-red-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-1"
-                  aria-label={isKo ? '프로필 이미지 삭제' : 'Remove profile image'}
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-
-              {/* Asked in the page rather than through window.confirm, which
-                  in-app webviews suppress -- a suppressed dialog reads as a
-                  dead button. Same reasoning as ConfirmActionButton. */}
-              {isAvatarRemoveArmed && (
-                <div className="absolute right-0 top-[calc(100%+8px)] z-30 flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-red-50 px-2.5 py-1.5 shadow-md">
-                  <span className="text-[11px] font-bold text-red-700">
-                    {isKo ? '정말 삭제할까요?' : 'Remove this image?'}
+            <div className="ml-auto flex items-center">
+              <button
+                type="button"
+                onClick={() => setIsProfilePhotoOpen(true)}
+                disabled={uploadingField === 'avatar'}
+                className="group relative flex shrink-0 cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-60"
+                aria-label={isKo ? '프로필 사진 편집' : 'Edit profile photo'}
+              >
+                <span className="relative flex h-16 w-16 items-center justify-center overflow-hidden rounded-full border border-gray-200 bg-gray-100 shadow-xs">
+                  {profile.avatarUrl ? (
+                    <img src={profile.avatarUrl} alt="Avatar" className="h-full w-full object-cover" />
+                  ) : (
+                    <Plus className="h-6 w-6 text-gray-400" />
+                  )}
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/35 text-white opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">
+                    <Pencil className="h-5 w-5" />
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAvatarRemoveArmed(false);
-                      handleRemoveImage('avatarUrl');
-                    }}
-                    className="cursor-pointer rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-black text-white transition hover:bg-red-700"
-                  >
-                    {isKo ? '삭제' : 'Remove'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsAvatarRemoveArmed(false)}
-                    className="cursor-pointer rounded-lg px-2 py-1 text-[11px] font-bold text-gray-500 transition hover:text-gray-800"
-                  >
-                    {isKo ? '취소' : 'Cancel'}
-                  </button>
-                </div>
-              )}
+                </span>
+              </button>
+              <input ref={avatarInputRef} type="file" accept="image/*" onChange={handleAvatarSelect} className="sr-only" />
             </div>
           </div>
           {uploadingField === 'avatar' && <p className="text-xs text-indigo-600 font-medium">{isKo ? '프로필 이미지 업로드 중...' : 'Avatar Uploading...'}</p>}
+
+          {activeLayout === 'hero' && (
+            <div className="grid grid-cols-1 items-start gap-3 rounded-2xl bg-gray-50 p-4 sm:grid-cols-[150px_minmax(0,1fr)] sm:gap-8">
+              <div>
+                <h3 className="text-sm font-bold text-gray-900">{isKo ? '이미지 표시' : 'Image display'}</h3>
+                <p className="mt-1 text-[11px] leading-4 text-gray-500">
+                  {isKo ? '히어로 이미지가 보이는 방식을 선택하세요.' : 'Choose how the hero image is framed.'}
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-2 rounded-xl bg-gray-200/70 p-1">
+                {([
+                  { id: 'contain', ko: '전체 보기', en: 'Show all' },
+                  { id: 'cover', ko: '화면 채우기', en: 'Fill frame' },
+                ] as const).map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={heroImageFit === option.id}
+                    onClick={() => setProfile({ ...profile, heroImageFit: option.id })}
+                    className={clsx(
+                      'rounded-lg px-3 py-2.5 text-xs font-bold transition',
+                      heroImageFit === option.id
+                        ? 'bg-white text-gray-950 shadow-sm ring-1 ring-black/5'
+                        : 'text-gray-500 hover:text-gray-900',
+                    )}
+                  >
+                    {isKo ? option.ko : option.en}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Banner Upload Option if layout === 'banner' */}
           {activeLayout === 'banner' && (
@@ -432,6 +473,27 @@ const ProfileEditor = () => {
       </div>
 
     </div>
+
+    <ProfilePhotoModal
+      isOpen={isProfilePhotoOpen && !avatarCrop}
+      avatarUrl={profile.avatarUrl}
+      isBusy={uploadingField === 'avatar'}
+      isKo={isKo}
+      onClose={() => setIsProfilePhotoOpen(false)}
+      onPickImage={() => avatarInputRef.current?.click()}
+      onRemoveImage={handleAvatarRemove}
+    />
+
+    {avatarCrop && (
+      <ProfileImageCropModal
+        isOpen
+        imageSrc={avatarCrop.src}
+        fileName={avatarCrop.fileName}
+        onClose={closeAvatarCrop}
+        onApply={handleAvatarUpload}
+      />
+    )}
+    </>
   );
 };
 
