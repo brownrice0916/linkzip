@@ -17,6 +17,7 @@ import {
 import { LOGIN_INTENT_SESSION_KEY, parkAuthError } from "./constants/authFlow";
 import { STOREFRONT_AVAILABLE } from "./config/featureFlags";
 import { isE2ERuntime, subscribeE2EAuthState } from "./lib/e2eRuntime";
+import SiteAdminRoute from "./components/SiteAdminRoute";
 
 const Landing = lazy(() => import("./pages/Landing"));
 const OnboardingFlow = lazy(() => import("./pages/onboarding/OnboardingFlow"));
@@ -342,7 +343,7 @@ function App() {
         <Route path="/signup" element={<Landing authMode="signup" />} />
         <Route path="/auth/kakao/complete" element={<KakaoAuthComplete />} />
         <Route path="/auth/naver/complete" element={<NaverAuthComplete />} />
-        <Route path="/site-admin" element={<ProtectedRoute><SiteAdmin /></ProtectedRoute>} />
+        <Route path="/site-admin" element={<SiteAdminRoute><SiteAdmin /></SiteAdminRoute>} />
 
         {/* Onboarding Flow */}
         <Route

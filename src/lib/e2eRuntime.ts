@@ -48,13 +48,46 @@ const readAccount = (): E2EAccount | null => {
 
 const writeAccount = (account: E2EAccount) => localStorage.setItem(ACCOUNT_KEY, JSON.stringify(account));
 
-export const e2eUser = (account: E2EAccount): User => ({
-  uid: account.uid,
-  email: account.email,
-  emailVerified: true,
-  providerData: [{ providerId: 'password', uid: account.email, displayName: null, email: account.email, phoneNumber: null, photoURL: null }],
-  getIdToken: async () => 'e2e-token',
-} as User);
+export const e2eUser = (account: E2EAccount): User => {
+  const user: User = {
+    uid: account.uid,
+    email: account.email,
+    emailVerified: true,
+    displayName: null,
+    phoneNumber: null,
+    photoURL: null,
+    providerId: 'password',
+    isAnonymous: false,
+    metadata: {},
+    providerData: [{ providerId: 'password', uid: account.email, displayName: null, email: account.email, phoneNumber: null, photoURL: null }],
+    refreshToken: 'e2e-refresh-token',
+    tenantId: null,
+    delete: async () => undefined,
+    getIdToken: async () => 'e2e-token',
+    getIdTokenResult: async () => {
+      const access = sessionStorage.getItem('linkzip:e2e:site-admin-access') || 'user';
+      const delay = Number(sessionStorage.getItem('linkzip:e2e:site-admin-delay') || '0');
+      if (delay > 0) await new Promise((resolve) => window.setTimeout(resolve, delay));
+      if (access === 'network-error') {
+        throw Object.assign(new Error('Simulated site admin network failure'), { code: 'auth/network-request-failed' });
+      }
+      return {
+        authTime: new Date(0).toISOString(),
+        claims: access === 'admin'
+          ? { siteAdmin: true, email: account.email, email_verified: true }
+          : { email: account.email, email_verified: true },
+        expirationTime: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        issuedAtTime: new Date().toISOString(),
+        signInProvider: 'password',
+        signInSecondFactor: null,
+        token: 'e2e-token',
+      };
+    },
+    reload: async () => undefined,
+    toJSON: () => ({ uid: account.uid, email: account.email }),
+  };
+  return user;
+};
 
 const announceAuthChange = () => window.dispatchEvent(new Event(AUTH_EVENT));
 
