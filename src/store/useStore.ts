@@ -3,6 +3,7 @@ import type { User } from 'firebase/auth';
 import { applyLinkClicks } from '../domain/profileData.ts';
 import { getThemeDesignPreset } from '../domain/themePresets.ts';
 import { entitlementsForPlan, type MembershipPlan } from '../domain/membershipPlans.ts';
+import { limitProfileSocialLinks, MAX_PROFILE_SOCIAL_LINKS } from '../lib/social.ts';
 
 export interface SocialLink {
   id: string;
@@ -219,6 +220,7 @@ export interface DesignSettings {
   buttonTextOpacity?: number;
   fontFamily: string;
   titleFontFamily?: string;
+  pageTextWeight?: 300 | 400 | 500 | 600 | 700;
   pageTextColor?: string;
   pageTextOpacity?: number;
   backgroundOpacity?: number;
@@ -267,17 +269,31 @@ export interface StorefrontSettings {
   backgroundColor?: string;
   cardStyle?: 'soft' | 'outlined' | 'bold';
   checkoutAvailability?: 'external_only' | 'internal';
+  sellerVerificationStatus?: 'not_submitted' | 'pending' | 'approved' | 'rejected';
   products?: StorefrontProductItem[];
 }
 
 export interface StorefrontProductItem extends ProductItem {
   description?: string;
   imageUrl?: string;
+  enabled?: boolean;
   // Kept for backwards compatibility with storefront items created before the
   // internal checkout flow. New products always use the same ProductItem
   // structure as a sales block.
   externalPurchaseUrl?: string;
   productType?: 'digital_file' | 'product';
+}
+
+export interface AnnouncementBannerSettings {
+  enabled: boolean;
+  text: string;
+  backgroundColor: string;
+  textColor: string;
+  /** Legacy preset retained so previously saved profiles keep their speed. */
+  speed: 'slow' | 'normal' | 'fast';
+  /** Seconds for one full ticker loop. Higher values move more slowly. */
+  durationSeconds?: number;
+  url?: string;
 }
 
 export interface UserProfile {
@@ -289,6 +305,10 @@ export interface UserProfile {
   phone?: string;
   countryCode?: string;
   showEmail?: boolean;
+  showProfileContact?: boolean;
+  profileContactType?: 'email' | 'link';
+  profileContactLabel?: string;
+  profileContactUrl?: string;
   showBio?: boolean;
   profileLayout?: 'classic' | 'hero' | 'avatar-hero' | 'banner' | 'cutout' | 'shape';
   heroImageFit?: 'contain' | 'cover';
@@ -296,6 +316,7 @@ export interface UserProfile {
   logoUrl?: string;
   titleColor?: string;
   bannerUrl?: string;
+  announcementBanner?: AnnouncementBannerSettings;
   hideWatermark?: boolean;
   verifiedAccount?: VerifiedAccountInfo;
   storefront?: StorefrontSettings;
@@ -323,6 +344,10 @@ export interface DMAutomationRule {
   postCaption?: string;
   buttons?: Array<{ label: string; url: string }>;
   commentReplies?: string[];
+  requireFollower?: boolean;
+  followerPromptMessage?: string;
+  followerCheckButtonLabel?: string;
+  followerRetryMessage?: string;
   isActive: boolean;
 }
 
@@ -352,6 +377,7 @@ export interface AppStateSnapshot {
   buttonTextOpacity?: number;
   fontFamily: string;
   titleFontFamily?: string;
+  pageTextWeight?: 300 | 400 | 500 | 600 | 700;
   pageTextColor?: string;
   pageTextOpacity?: number;
   backgroundOpacity?: number;
@@ -378,6 +404,9 @@ export interface AppStateSnapshot {
 
 export interface ProfileWorkspace {
   id: string;
+  teamMembers?: TeamMember[];
+  alimtalkSettings?: AlimtalkSettings;
+  metaAccessToken?: string;
   profile: UserProfile;
   templateType: 'color' | 'preset';
   templateValue: string;
@@ -417,6 +446,7 @@ interface AppState {
   buttonTextOpacity?: number;
   fontFamily: string;
   titleFontFamily?: string;
+  pageTextWeight?: 300 | 400 | 500 | 600 | 700;
   pageTextColor?: string;
   pageTextOpacity?: number;
   backgroundOpacity?: number;
@@ -523,6 +553,7 @@ const getSnapshotFromState = (state: any): AppStateSnapshot => ({
   buttonTextOpacity: state.buttonTextOpacity,
   fontFamily: state.fontFamily,
   titleFontFamily: state.titleFontFamily,
+  pageTextWeight: state.pageTextWeight,
   pageTextColor: state.pageTextColor,
   pageTextOpacity: state.pageTextOpacity,
   backgroundOpacity: state.backgroundOpacity,
@@ -543,12 +574,15 @@ const getSnapshotFromState = (state: any): AppStateSnapshot => ({
   teamMembers: JSON.parse(JSON.stringify(state.teamMembers || [])),
   alimtalkSettings: JSON.parse(JSON.stringify(state.alimtalkSettings || {})),
   metaAccessToken: state.metaAccessToken || '',
-  // dmRules and instagramAccount are owned by instagramConnections/{uid}; a copy
+  // dmRules and instagramAccount are owned by the profile-scoped instagramConnections document; a copy
   // here is a second source of truth that goes stale on disconnect.
 });
 
 const getWorkspaceFromState = (state: any, id = state.activeProfileId || 'primary'): ProfileWorkspace => ({
   id,
+  teamMembers: JSON.parse(JSON.stringify(state.teamMembers || [])),
+  alimtalkSettings: JSON.parse(JSON.stringify(state.alimtalkSettings || {})),
+  metaAccessToken: state.metaAccessToken || '',
   profile: JSON.parse(JSON.stringify(state.profile || {})),
   templateType: state.templateType,
   templateValue: state.templateValue,
@@ -566,6 +600,7 @@ const getWorkspaceFromState = (state: any, id = state.activeProfileId || 'primar
     buttonTextOpacity: state.buttonTextOpacity,
     fontFamily: state.fontFamily,
     titleFontFamily: state.titleFontFamily,
+    pageTextWeight: state.pageTextWeight,
     pageTextColor: state.pageTextColor,
     pageTextOpacity: state.pageTextOpacity,
     backgroundOpacity: state.backgroundOpacity,
@@ -604,11 +639,20 @@ const getStateFromWorkspace = (workspace: ProfileWorkspace) => {
     !workspace.design?.buttonColor || !workspace.design?.buttonTextColor || !workspace.design?.pageTextColor
   );
   return ({
+  // Refetch DM state for this profile; never carry it across workspace changes.
+  instagramAccount: '',
+  dmRules: [],
+  metaAccessToken: workspace.metaAccessToken || '',
+  teamMembers: JSON.parse(JSON.stringify(workspace.teamMembers || [])),
+  alimtalkSettings: JSON.parse(JSON.stringify(workspace.alimtalkSettings || { apiKey: '', apiSecret: '', senderPhone: '', templateCode: '', isEnabled: false })),
+  pageViews: 0,
+  analyticsDailyHistory: [],
+  analyticsLinkClicks: {},
   profile: JSON.parse(JSON.stringify(workspace.profile)),
   templateType: workspace.templateType || 'preset',
   templateValue: workspace.templateValue || 'minimalist',
   socialLinks: JSON.parse(JSON.stringify(workspace.socialLinks || [])),
-  customLinks: clearLegacyDemoLinks(JSON.parse(JSON.stringify(workspace.customLinks || []))),
+  customLinks: applyLinkClicks(clearLegacyDemoLinks(JSON.parse(JSON.stringify(workspace.customLinks || []))), {}),
   buttonStyle: usePresetDefaults ? preset.buttonStyle : (workspace.design?.buttonStyle ?? preset.buttonStyle),
   buttonRoundness: usePresetDefaults ? preset.buttonRoundness : (workspace.design?.buttonRoundness ?? preset.buttonRoundness),
   buttonShadow: usePresetDefaults ? preset.buttonShadow : (workspace.design?.buttonShadow ?? preset.buttonShadow),
@@ -620,6 +664,7 @@ const getStateFromWorkspace = (workspace: ProfileWorkspace) => {
   buttonTextOpacity: usePresetDefaults ? preset.buttonTextOpacity : (workspace.design?.buttonTextOpacity ?? preset.buttonTextOpacity),
   fontFamily: usePresetDefaults ? preset.fontFamily : (workspace.design?.fontFamily || preset.fontFamily),
   titleFontFamily: usePresetDefaults ? preset.titleFontFamily : (workspace.design?.titleFontFamily ?? preset.titleFontFamily),
+  pageTextWeight: workspace.design?.pageTextWeight,
   pageTextColor: usePresetDefaults ? preset.pageTextColor : (workspace.design?.pageTextColor || preset.pageTextColor),
   pageTextOpacity: usePresetDefaults ? preset.pageTextOpacity : (workspace.design?.pageTextOpacity ?? preset.pageTextOpacity),
   backgroundOpacity: usePresetDefaults ? preset.backgroundOpacity : (workspace.design?.backgroundOpacity ?? preset.backgroundOpacity),
@@ -732,6 +777,7 @@ export const useStore = create<AppState>((set) => ({
   textScalePercent: 100,
   fontFamily: 'Inter',
   titleFontFamily: '',
+  pageTextWeight: undefined,
   sticker: '',
   stickerX: 62,
   stickerY: 22,
@@ -817,7 +863,7 @@ export const useStore = create<AppState>((set) => ({
   setSocialLinks: (links) => set((state) => {
     const snap = getSnapshotFromState(state);
     return {
-      socialLinks: links,
+      socialLinks: limitProfileSocialLinks(links),
       undoStack: [...state.undoStack, snap],
       redoStack: [],
       isDirty: true
@@ -825,6 +871,7 @@ export const useStore = create<AppState>((set) => ({
   }),
 
   addSocialLink: (link) => set((state) => {
+    if (state.socialLinks.length >= MAX_PROFILE_SOCIAL_LINKS) return state;
     const snap = getSnapshotFromState(state);
     return {
       socialLinks: [...state.socialLinks, link],
@@ -946,6 +993,7 @@ export const useStore = create<AppState>((set) => ({
           textScale: 'md',
           textScalePercent: 100,
           fontFamily: 'Inter',
+          pageTextWeight: undefined,
         },
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -1015,6 +1063,10 @@ export const useStore = create<AppState>((set) => ({
   loadData: (data) => set((state) => {
     const requestedWorkspaces = (data.profileWorkspaces as ProfileWorkspace[] | undefined)?.map((workspace) => ({
       ...workspace,
+      // One-time legacy fallback belongs only to the original workspace.
+      teamMembers: workspace.teamMembers ?? (workspace.id === 'primary' ? data.teamMembers || [] : []),
+      alimtalkSettings: workspace.alimtalkSettings ?? (workspace.id === 'primary' ? data.alimtalkSettings : undefined),
+      metaAccessToken: workspace.metaAccessToken ?? (workspace.id === 'primary' ? data.metaAccessToken || '' : ''),
       customLinks: clearLegacyDemoLinks(workspace.customLinks || []),
     }));
     const activeId = data.activeProfileId || requestedWorkspaces?.[0]?.id || state.activeProfileId || 'primary';
@@ -1022,6 +1074,14 @@ export const useStore = create<AppState>((set) => ({
     const newState = {
       ...state,
       ...data,
+      teamMembers: data.teamMembers || [],
+      alimtalkSettings: data.alimtalkSettings || { apiKey: '', apiSecret: '', senderPhone: '', templateCode: '', isEnabled: false },
+      metaAccessToken: data.metaAccessToken || '',
+      instagramAccount: '',
+      dmRules: [],
+      pageViews: 0,
+      analyticsDailyHistory: [],
+      analyticsLinkClicks: {},
       ...(data.customLinks ? { customLinks: clearLegacyDemoLinks(data.customLinks as CustomLink[]) } : {}),
       ...(requestedWorkspaces ? { profileWorkspaces: requestedWorkspaces } : {}),
       ...(activeWorkspace ? getStateFromWorkspace(activeWorkspace) : {}),

@@ -13,23 +13,38 @@ test('login form has persistent labels and announces validation feedback', async
   await expect(page.getByLabel('비밀번호', { exact: true })).toHaveAttribute('aria-invalid', 'true');
 });
 
-test('signup form exposes each step and persistent account labels', async ({ page }) => {
+test('public signup form opens without an invite code', async ({ page }) => {
   await page.goto('/signup');
 
   await expect(page.getByRole('heading', { name: '회원가입' })).toBeVisible();
-  await expect(page.getByLabel('초대코드', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('초대코드', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('이메일', { exact: true })).toBeVisible();
+  await expect(page.getByLabel(/비밀번호/)).toBeVisible();
   await expect(page.locator('[aria-label="회원가입 1단계"]')).toBeVisible();
   await expect(page.getByRole('button', { name: '로그인하기' })).toBeVisible();
 });
 
-test('login modal traps focus, closes with Escape, and restores focus', async ({ page }) => {
+test('SNS signup asks for provider-specific required consent before redirecting', async ({ page }) => {
+  await page.goto('/signup');
+
+  await page.getByRole('button', { name: '네이버로 가입' }).click();
+  const dialog = page.getByRole('dialog', { name: '네이버로 가입하기' });
+  const continueButton = dialog.getByRole('button', { name: '동의하고 네이버로 계속하기' });
+
+  await expect(dialog).toBeVisible();
+  await expect(continueButton).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: /이용약관/ }).check();
+  await expect(continueButton).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: /개인정보 수집·이용/ }).check();
+  await expect(continueButton).toBeEnabled();
+
+  await dialog.getByRole('button', { name: 'SNS 가입 약관 동의 닫기' }).click();
+  await expect(dialog).toBeHidden();
+});
+
+test('parked login errors open an accessible modal that closes with Escape', async ({ page }) => {
+  await page.addInitScript(() => sessionStorage.setItem('linkzip_auth_error', JSON.stringify({ kind: 'account-not-found', detail: '테스트 로그인 오류' })));
   await page.goto('/');
-  const loginTrigger = page.getByRole('button', { name: '로그인', exact: true }).first();
-  await loginTrigger.focus();
-  await page.evaluate(() => {
-    sessionStorage.setItem('linkzip_login_intent', '1');
-    window.dispatchEvent(new CustomEvent('linkzip:beta-access-error', { detail: '테스트 로그인 오류' }));
-  });
   const dialog = page.getByRole('dialog', { name: '로그인' });
   const closeButton = page.getByRole('button', { name: '로그인 창 닫기' });
 
@@ -39,7 +54,6 @@ test('login modal traps focus, closes with Escape, and restores focus', async ({
   await expect(page.getByRole('button', { name: 'Google로 로그인' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
-  await expect(loginTrigger).toBeFocused();
 });
 
 test('legal and unknown public routes remain reachable', async ({ page }) => {

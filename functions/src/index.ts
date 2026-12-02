@@ -4,7 +4,7 @@ import {FieldValue, Timestamp, getFirestore, type DocumentReference} from "fireb
 import {getStorage} from "firebase-admin/storage";
 import {logger} from "firebase-functions";
 import {defineSecret} from "firebase-functions/params";
-import {onDocumentCreated} from "firebase-functions/v2/firestore";
+import {onDocumentCreated, onDocumentUpdated} from "firebase-functions/v2/firestore";
 import {HttpsError, onCall, onRequest} from "firebase-functions/v2/https";
 import {onSchedule} from "firebase-functions/v2/scheduler";
 import {onObjectFinalized} from "firebase-functions/v2/storage";
@@ -13,13 +13,18 @@ import type {Request} from "firebase-functions/v2/https";
 import type {Response} from "express";
 
 import {
+  buildInstagramTemplateText,
   buildReplyText,
   decryptSecret,
   deliveryId,
   describeInstagramWebhookPayload,
   encryptSecret,
   extractInstagramInboundEvents,
+  followerGateQuickReplyPayload,
+  followerGateRuleId,
   hashOAuthState,
+  isConfirmedInstagramFollower,
+  latestConnectedInstagramConnectionIndex,
   matchingRule,
   normalizeAutomationRules,
   randomOAuthState,
@@ -28,12 +33,23 @@ import {
   type InstagramInboundEvent,
 } from "./instagramAutomation.js";
 
+import {profileIdFromRequest, ownsProfile, profileConnectionId, profileDocumentPath, privateProfilePath, privateWorkspaceForUsername} from "./profileScope.js";
+import {instagramConnectionId, instagramProfileId, ownsInstagramProfile} from "./instagramProfileScope.js";
+
 import {
   parseSignedRequest,
   verifyMetaSignature,
   verifyWebhookChallenge,
   webhookEventId,
 } from "./metaWebhook.js";
+import {
+  isSolapiResourceId,
+  normalizeSolapiPhone,
+  parseApprovedSolapiTemplate,
+  solapiRequest,
+  solapiTemplateVariables,
+  SolapiApiError,
+} from "./solapi.js";
 import {
   INSTAGRAM_PRODUCTION_ORIGIN,
   INSTAGRAM_REDIRECT_URI,
@@ -45,8 +61,15 @@ import {
   isSiteAdmin,
   normalizeInviteCode,
 } from "./betaAccess.js";
-import {canCreateMarketplaceTossOrder} from "./paymentEnvironment.js";
-import {decidePaymentReconciliation, planPaymentRefund} from "./paymentOperations.js";
+import {canCreateMarketplaceTossOrder, canUseTossSecretForOrigin} from "./paymentEnvironment.js";
+import {
+  assertPaymentCallbackMatchesOrder,
+  decidePaymentReconciliation,
+  isTossConfirmationOutcomeUncertain,
+  planPaymentRefund,
+  providerPaymentMatches,
+  tossSecretRoleForPayment,
+} from "./paymentOperations.js";
 import {advanceFixedWindowRateLimit} from "./requestRateLimit.js";
 import {parseCspReportRequestBody, sanitizeCspReportPayload} from "./cspReport.js";
 import {
@@ -64,12 +87,33 @@ import {
   isValidGuestbookPassword,
   normalizeGuestbookText,
 } from "./guestbookSubmission.js";
+import {shouldRecordPublicAnalyticsEvent} from "./analyticsPolicy.js";
+import {addBillingPeriodUtc, billingCycleId, hasActiveBillingLease, shouldRunSubscriptionCharge} from "./membershipBilling.js";
+import {isValidFirebaseUid} from "./firebaseUid.js";
+import {
+  normalizeOrderLookupEmail,
+  normalizeOrderLookupPhone,
+  orderMatchesBuyerIdentity,
+} from "./orderLookupIdentity.js";
+import {
+  TOSS_PAYOUT_API_ORIGIN,
+  basicAuthorization,
+  decryptTossPayoutBody,
+  encryptTossPayoutBody,
+  payoutAmountAfterRefund,
+  payoutHoldUntil,
+  refPayoutIdFor,
+  refSellerIdFor,
+  sellerCanReceivePayout,
+  verifyTossPayoutWebhook,
+} from "./tossPayout.js";
 import {
   BETA_LIFETIME_PREMIUM_GRANT,
   BETA_SHARED_FILE_OWNER_DOWNLOADS_PER_DAY,
   BETA_SHARED_FILE_UPLOAD_BYTES_PER_DAY,
   PLAN_ENTITLEMENTS,
   entitlementsForUser,
+  instagramDmAddonCreditsForUser,
   isBetaLifetimePremium,
   resolveActiveMembershipPlan,
   sharedFileBytesForUser,
@@ -86,6 +130,12 @@ const metaInstagramAppId = defineSecret("META_INSTAGRAM_APP_ID");
 const metaInstagramAppSecret = defineSecret("META_INSTAGRAM_APP_SECRET");
 const metaTokenEncryptionKey = defineSecret("META_TOKEN_ENCRYPTION_KEY");
 const tossSecretKey = defineSecret("TOSS_SECRET_KEY");
+const tossSalesSecretKey = defineSecret("TOSS_SALES_SECRET_KEY");
+const tossAccountVerificationSecretKey = defineSecret("TOSS_ACCOUNT_VERIFICATION_SECRET_KEY");
+const tossBillingSecretKey = defineSecret("TOSS_BILLING_SECRET_KEY");
+const tossBillingEncryptionKey = defineSecret("TOSS_BILLING_ENCRYPTION_KEY");
+const tossPayoutSecretKey = defineSecret("TOSS_PAYOUT_SECRET_KEY");
+const tossPayoutSecurityKey = defineSecret("TOSS_PAYOUT_SECURITY_KEY");
 const kakaoRestApiKey = defineSecret("KAKAO_REST_API_KEY");
 const kakaoClientSecret = defineSecret("KAKAO_CLIENT_SECRET");
 const naverClientId = defineSecret("NAVER_CLIENT_ID");
@@ -201,6 +251,7 @@ interface NaverProfileResponse {
 
 interface InstagramConnection {
   uid: string;
+  profileId?: string;
   instagramUserId: string;
   instagramWebhookUserId?: string;
   username: string;
@@ -226,6 +277,7 @@ interface PublicSalesProduct {
   name?: unknown;
   price?: unknown;
   discountPrice?: unknown;
+  productType?: unknown;
   fileName?: unknown;
   filePath?: unknown;
   stock?: unknown;
@@ -347,15 +399,146 @@ const findPublicLink = (links: unknown, linkId: string): PublicSalesLink | null 
 const findPrivateProfileLinks = (
   userData: FirebaseFirestore.DocumentData | undefined,
   username: string,
-): unknown => {
-  if (!userData) return [];
-  const workspaces = Array.isArray(userData.profileWorkspaces) ? userData.profileWorkspaces : [];
-  const workspace = workspaces.find((candidate: unknown) => {
-    if (!candidate || typeof candidate !== "object") return false;
-    const profile = (candidate as {profile?: {username?: unknown}}).profile;
-    return typeof profile?.username === "string" && profile.username.trim().toLowerCase() === username;
-  }) as {customLinks?: unknown} | undefined;
-  return workspace?.customLinks || userData.customLinks || [];
+): unknown => privateWorkspaceForUsername(userData, username)?.customLinks || [];
+
+const findPrivateStorefrontProduct = (
+  userData: FirebaseFirestore.DocumentData | undefined,
+  username: string,
+  productId: string,
+): PublicSalesProduct | undefined => {
+  const savedProducts = privateWorkspaceForUsername(userData, username)?.profile?.storefront?.products;
+  const products = Array.isArray(savedProducts) ? savedProducts as PublicSalesProduct[] : [];
+  return products.find((product) => product?.id === productId);
+};
+
+type InventoryOrderData = FirebaseFirestore.DocumentData & {
+  ownerUid?: unknown;
+  publicProfileId?: unknown;
+  targetUsername?: unknown;
+  blockId?: unknown;
+  productId?: unknown;
+  quantity?: unknown;
+};
+
+const setProductStockInLinks = (
+  links: unknown,
+  blockId: string,
+  productId: string,
+  stock: number,
+): {value: unknown; changed: boolean} => {
+  if (!Array.isArray(links)) return {value: links, changed: false};
+  let changed = false;
+  const value = links.map((candidate) => {
+    if (!candidate || typeof candidate !== "object") return candidate;
+    const link = candidate as FirebaseFirestore.DocumentData;
+    let next = link;
+    if (link.id === blockId && Array.isArray(link.salesConfig?.products)) {
+      const products = link.salesConfig.products.map((product: unknown) => {
+        if (!product || typeof product !== "object" || (product as {id?: unknown}).id !== productId) return product;
+        changed = true;
+        return {...product as Record<string, unknown>, stock};
+      });
+      next = {...next, salesConfig: {...link.salesConfig, products}};
+    }
+    const nested = setProductStockInLinks(link.links, blockId, productId, stock);
+    if (nested.changed) {
+      changed = true;
+      next = {...next, links: nested.value};
+    }
+    return next;
+  });
+  return {value, changed};
+};
+
+const stockFromProfileData = (
+  data: FirebaseFirestore.DocumentData | undefined,
+  blockId: string,
+  productId: string,
+): number | null => {
+  const storefrontProducts = Array.isArray(data?.profile?.storefront?.products)
+    ? data?.profile?.storefront?.products as PublicSalesProduct[]
+    : [];
+  const storefrontProduct = blockId === `store-${productId}`
+    ? storefrontProducts.find((product) => product?.id === productId)
+    : undefined;
+  const block = findPublicLink(data?.customLinks, blockId);
+  const products = Array.isArray(block?.salesConfig?.products)
+    ? block?.salesConfig?.products as PublicSalesProduct[]
+    : [];
+  const product = storefrontProduct || products.find((item) => item?.id === productId);
+  return typeof product?.stock === "number" ? Math.max(0, Math.floor(product.stock)) : null;
+};
+
+const inventoryProfileUpdates = (
+  data: FirebaseFirestore.DocumentData,
+  targetUsername: string,
+  blockId: string,
+  productId: string,
+  stock: number,
+) => {
+  const updateProfile = (profile: FirebaseFirestore.DocumentData | undefined) => {
+    if (!profile) return profile;
+    const products = Array.isArray(profile.storefront?.products)
+      ? profile.storefront.products.map((product: unknown) => product && typeof product === "object" && (product as {id?: unknown}).id === productId
+        ? {...product as Record<string, unknown>, stock}
+        : product)
+      : profile.storefront?.products;
+    return products === profile.storefront?.products
+      ? profile
+      : {...profile, storefront: {...profile.storefront, products}};
+  };
+  const links = setProductStockInLinks(data.customLinks, blockId, productId, stock);
+  const rootMatches = cleanString(data.profile?.username || data.username, 30).toLowerCase() === targetUsername;
+  const profileWorkspaces = Array.isArray(data.profileWorkspaces)
+    ? data.profileWorkspaces.map((workspace: unknown) => {
+      if (!workspace || typeof workspace !== "object") return workspace;
+      const value = workspace as FirebaseFirestore.DocumentData;
+      if (cleanString(value.profile?.username, 30).toLowerCase() !== targetUsername) return workspace;
+      const workspaceLinks = setProductStockInLinks(value.customLinks, blockId, productId, stock);
+      return {
+        ...value,
+        profile: updateProfile(value.profile),
+        ...(workspaceLinks.changed ? {customLinks: workspaceLinks.value} : {}),
+      };
+    })
+    : undefined;
+  return {
+    ...(rootMatches ? {profile: updateProfile(data.profile)} : {}),
+    ...(rootMatches && links.changed ? {customLinks: links.value} : {}),
+    ...(profileWorkspaces ? {profileWorkspaces} : {}),
+    updatedAt: new Date().toISOString(),
+  };
+};
+
+const adjustReservedInventory = async (
+  transaction: FirebaseFirestore.Transaction,
+  orderData: InventoryOrderData,
+  direction: "reserve" | "restore",
+) => {
+  const ownerUid = cleanString(orderData.ownerUid, 128);
+  const publicProfileId = cleanString(orderData.publicProfileId, 180);
+  const targetUsername = cleanString(orderData.targetUsername, 30).toLowerCase();
+  const blockId = cleanString(orderData.blockId, 128);
+  const productId = cleanString(orderData.productId, 128);
+  const quantity = Math.max(1, Math.floor(Number(orderData.quantity) || 1));
+  if (!ownerUid || !publicProfileId || !targetUsername || !blockId || !productId) return false;
+  const userRef = db.collection("users").doc(ownerUid);
+  const publicRef = db.collection("publicProfiles").doc(publicProfileId);
+  const [userSnapshot, publicSnapshot] = await Promise.all([
+    transaction.get(userRef),
+    transaction.get(publicRef),
+  ]);
+  const currentStock = stockFromProfileData(publicSnapshot.data(), blockId, productId);
+  if (currentStock === null) return false;
+  if (direction === "reserve" && currentStock < quantity) throw new Error("OUT_OF_STOCK");
+  const nextStock = direction === "reserve" ? currentStock - quantity : currentStock + quantity;
+  if (userSnapshot.exists) {
+    transaction.set(userRef, inventoryProfileUpdates(userSnapshot.data() || {}, targetUsername, blockId, productId, nextStock), {merge: true});
+  }
+  if (publicSnapshot.exists) {
+    transaction.set(publicRef, inventoryProfileUpdates(publicSnapshot.data() || {}, targetUsername, blockId, productId, nextStock), {merge: true});
+  }
+  return true;
 };
 
 const productWithinPlanLimit = (
@@ -386,17 +569,6 @@ const productWithinPlanLimit = (
   return allowed;
 };
 
-const hasCustomerFormBlock = (userData: FirebaseFirestore.DocumentData | undefined, blockId: string) => {
-  const workspaces = Array.isArray(userData?.profileWorkspaces) ? userData.profileWorkspaces : [];
-  const linkSets = workspaces.length > 0
-    ? workspaces.map((workspace: {customLinks?: unknown}) => workspace.customLinks)
-    : [userData?.customLinks];
-  return linkSets.some((links: unknown) => {
-    const block = findPublicLink(links, blockId);
-    return block?.type === "customer_info" && block.isVisible !== false;
-  });
-};
-
 const platformFeeFor = (amount: number, percent: number) =>
   Math.floor(amount * percent / 100);
 
@@ -408,25 +580,41 @@ const writePlatformFeeLedger = (
   provider: "toss" | "bank_transfer",
 ) => {
   const feeAmount = Number(orderData?.platformFeeAmount || 0);
-  if (feeAmount < 1) return;
+  const grossAmount = Number(orderData?.amount || 0);
+  const sellerNetAmount = Number(orderData?.sellerNetAmount || 0);
+  if (!Number.isSafeInteger(grossAmount) || grossAmount < 1
+    || !Number.isSafeInteger(sellerNetAmount) || sellerNetAmount < 0) return;
   transaction.set(db.collection("platformFeeLedger").doc(orderNumber), {
     orderNumber,
     ownerUid,
     kind: orderData?.kind === "donation" ? "donation" : "sales",
     sellerPlan: orderData?.sellerPlan || "basic",
-    grossAmount: Number(orderData?.amount || 0),
+    grossAmount,
     platformFeePercent: Number(orderData?.platformFeePercent || 0),
     platformFeeAmount: feeAmount,
-    sellerNetAmount: Number(orderData?.sellerNetAmount || 0),
+    sellerNetAmount,
     paymentProvider: provider,
     collectionStatus: provider === "toss" ? "held_for_settlement" : "receivable",
+    payoutStatus: provider === "toss" ? "holding" : "not_applicable",
+    payoutEligibleAt: provider === "toss" ? Timestamp.fromMillis(payoutHoldUntil(Date.now())) : null,
+    refundedAmount: 0,
     createdAt: FieldValue.serverTimestamp(),
   }, {merge: true});
 };
 
 const instagramEntitlementsForUid = async (uid: string) => {
   const userSnapshot = await db.collection("users").doc(uid).get();
-  return entitlementsForUser(userSnapshot.data());
+  const data = userSnapshot.data();
+  const access = entitlementsForUser(data);
+  const addonCredits = instagramDmAddonCreditsForUser(data);
+  if (addonCredits === 0 || access.entitlements.maxInstagramDeliveriesPerMonth === null) return access;
+  return {
+    ...access,
+    entitlements: {
+      ...access.entitlements,
+      maxInstagramDeliveriesPerMonth: access.entitlements.maxInstagramDeliveriesPerMonth + addonCredits,
+    },
+  };
 };
 
 export const submitCustomerData = onCall(
@@ -437,7 +625,7 @@ export const submitCustomerData = onCall(
     const email = cleanString(request.data?.data?.email, 200);
     const phone = cleanString(request.data?.data?.phone, 50);
     const name = cleanString(request.data?.data?.name, 100);
-    if (!/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) || !blockId || (!email && !phone && !name)) {
+    if (!isValidFirebaseUid(ownerUid) || !blockId || (!email && !phone && !name)) {
       throw new HttpsError("invalid-argument", "제출할 고객 정보를 확인해주세요.");
     }
     const rateLimit = await enforcePublicRateLimit({
@@ -449,17 +637,19 @@ export const submitCustomerData = onCall(
     if (!rateLimit.allowed) {
       throw new HttpsError("resource-exhausted", "제출 요청이 너무 많습니다. 잠시 후 다시 시도해주세요.");
     }
+    const {profileId, data: publicData} = await publicProfileScope(ownerUid, request.data?.targetUsername);
+    const form = findPublicLink(publicData.customLinks, blockId);
     const userSnapshot = await db.collection("users").doc(ownerUid).get();
-    if (!userSnapshot.exists || !hasCustomerFormBlock(userSnapshot.data(), blockId)) {
+    if (!userSnapshot.exists || form?.type !== "customer_info" || form.isVisible === false) {
       throw new HttpsError("not-found", "고객 정보 수집 양식을 찾을 수 없습니다.");
     }
     const {entitlements} = entitlementsForUser(userSnapshot.data());
     if (!entitlements.canUseCustomerForms) {
       throw new HttpsError("permission-denied", "현재 프로필에서는 고객 정보를 수집할 수 없습니다.");
     }
-    const entries = db.collection("users").doc(ownerUid).collection("collected_customer_data");
+    const entries = db.doc(privateProfilePath(ownerUid, profileId)).collection("collected_customer_data");
     const countSnapshot = await entries.count().get();
-    const usageRef = db.collection("customerDataUsage").doc(ownerUid);
+    const usageRef = db.doc(profileDocumentPath("customerDataUsage", ownerUid, profileId));
     const entryRef = entries.doc();
     await db.runTransaction(async (transaction) => {
       const usageSnapshot = await transaction.get(usageRef);
@@ -473,6 +663,8 @@ export const submitCustomerData = onCall(
         updatedAt: FieldValue.serverTimestamp(),
       }, {merge: true});
       transaction.set(entryRef, {
+        profileId,
+        targetUsername: cleanString(publicData.username || publicData.profile?.username, 30),
         blockId,
         email,
         phone,
@@ -492,7 +684,7 @@ export const submitAnonymousMessage = onCall(
     const targetUsername = cleanString(request.data?.targetUsername, 30).toLowerCase();
     const content = cleanString(request.data?.content, 1000);
     if (
-      !/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) ||
+      !isValidFirebaseUid(ownerUid) ||
       !blockId ||
       !/^[a-z0-9._-]{3,30}$/.test(targetUsername) ||
       !content
@@ -545,11 +737,15 @@ export const recordPublicAnalytics = onCall(
       request.data?.eventType === "view" ? "view" : "";
     const linkId = cleanString(request.data?.linkId, 128);
     if (
-      !/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) ||
+      !isValidFirebaseUid(ownerUid) ||
       !eventType ||
       (eventType === "click" && !linkId)
     ) {
       throw new HttpsError("invalid-argument", "분석 이벤트를 확인해주세요.");
+    }
+
+    if (!shouldRecordPublicAnalyticsEvent(ownerUid, request.auth?.uid)) {
+      return {recorded: false};
     }
 
     const rateLimit = await enforcePublicRateLimit({
@@ -562,25 +758,15 @@ export const recordPublicAnalytics = onCall(
       throw new HttpsError("resource-exhausted", "분석 요청이 너무 많습니다.");
     }
 
-    const profileSnapshot = await db.collection("publicProfiles")
-      .where("ownerUid", "==", ownerUid)
-      .get();
-    // Older profiles and brand-new profiles can legitimately omit planPaused
-    // until the visibility trigger stamps it. Only an explicit `true` means
-    // the profile is unavailable; querying for `false` excluded both cases and
-    // silently dropped their analytics events.
-    const activeProfiles = profileSnapshot.docs.filter((profile) =>
-      profile.data()?.planPaused !== true,
-    );
-    if (activeProfiles.length === 0) {
-      throw new HttpsError("not-found", "공개 프로필을 찾을 수 없습니다.");
-    }
+    const {profileId, data: publicData} = await publicProfileScope(ownerUid, request.data?.targetUsername);
     if (eventType === "click") {
-      const hasLink = activeProfiles.some((profile) =>
-        Boolean(findPublicLink(profile.data().customLinks, linkId)),
-      );
+      const hasLink = Boolean(findPublicLink(publicData.customLinks, linkId))
+        || (Array.isArray(publicData.socialLinks) && publicData.socialLinks.some((link) =>
+          linkId === `social-${link.id || link.platform}`,
+        ));
       if (!hasLink) throw new HttpsError("not-found", "분석할 링크를 찾을 수 없습니다.");
     }
+    const analyticsRef = db.doc(profileDocumentPath("analytics", ownerUid, profileId));
 
     const date = new Intl.DateTimeFormat("en-CA", {
       timeZone: "Asia/Seoul",
@@ -589,9 +775,9 @@ export const recordPublicAnalytics = onCall(
       day: "2-digit",
     }).format(new Date());
     const batch = db.batch();
-    const dailyRef = db.collection("analytics").doc(ownerUid).collection("daily").doc(date);
+    const dailyRef = analyticsRef.collection("daily").doc(date);
     if (eventType === "view") {
-      batch.set(db.collection("analytics").doc(ownerUid), {
+      batch.set(analyticsRef, {
         pageViews: FieldValue.increment(1),
       }, {merge: true});
       batch.set(dailyRef, {
@@ -600,7 +786,7 @@ export const recordPublicAnalytics = onCall(
         clicks: FieldValue.increment(0),
       }, {merge: true});
     } else {
-      batch.set(db.collection("analytics").doc(ownerUid).collection("links").doc(linkId), {
+      batch.set(analyticsRef.collection("links").doc(linkId), {
         linkId,
         clicks: FieldValue.increment(1),
         updatedAt: FieldValue.serverTimestamp(),
@@ -614,6 +800,56 @@ export const recordPublicAnalytics = onCall(
     }
     await batch.commit();
     return {recorded: true};
+  },
+);
+
+export const getProfileAnalytics = onCall(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20},
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId, userData} = await requireProfile(request.auth.uid, request.data?.profileId);
+    const start = cleanString(request.data?.startDate, 10);
+    const end = cleanString(request.data?.endDate, 10);
+    const cursor = cleanString(request.data?.cursor, 10);
+    const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value);
+    if (!validDate(start) || !validDate(end) || (cursor && !validDate(cursor))) {
+      throw new HttpsError("invalid-argument", "조회 기간을 확인해주세요.");
+    }
+    let startDate = start <= end ? start : end;
+    const endDate = start <= end ? end : start;
+    const {entitlements} = entitlementsForUser(userData);
+    if (entitlements.analyticsDays !== null) {
+      const earliest = new Date();
+      earliest.setUTCDate(earliest.getUTCDate() - entitlements.analyticsDays + 1);
+      const dateKey = new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"}).format(earliest);
+      if (startDate < dateKey) startDate = dateKey;
+    }
+    let query = db.doc(profileDocumentPath("analytics", request.auth.uid, profileId))
+      .collection("daily").where("date", ">=", startDate).where("date", "<=", endDate).orderBy("date", "desc");
+    if (cursor) query = query.startAfter(cursor);
+    const snapshot = await query.limit(31).get();
+    const docs = snapshot.docs.slice(0, 30);
+    return {
+      daily: docs.map((doc) => {
+        const data = doc.data();
+        return {date: data.date || doc.id, views: Number(data.views || 0), clicks: Number(data.clicks || 0), linkClicks: data.linkClicks || {}};
+      }),
+      cursor: docs.at(-1)?.data().date || null,
+      hasMore: snapshot.size > 30,
+    };
+  },
+);
+
+export const resetProfileAnalytics = onCall(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 60},
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId} = await requireProfile(request.auth.uid, request.data?.profileId);
+    const ref = db.doc(profileDocumentPath("analytics", request.auth.uid, profileId));
+    // Primary contains secondary profile subcollections: never recursive-delete it.
+    await Promise.all([db.recursiveDelete(ref.collection("daily")), db.recursiveDelete(ref.collection("links"))]);
+    await ref.set({pageViews: 0}, {merge: true});
+    return {reset: true};
   },
 );
 
@@ -775,7 +1011,12 @@ export const submitGuestbookReply = onCall(
 );
 
 export const deleteMyAccount = onCall(
-  {region: "asia-northeast3", memory: "512MiB", timeoutSeconds: 120},
+  {
+    region: "asia-northeast3",
+    memory: "512MiB",
+    timeoutSeconds: 120,
+    secrets: [tossBillingSecretKey, tossBillingEncryptionKey],
+  },
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
     const uid = request.auth.uid;
@@ -784,13 +1025,68 @@ export const deleteMyAccount = onCall(
       throw new HttpsError("failed-precondition", "보안을 위해 다시 로그인한 뒤 탈퇴해주세요.");
     }
 
+    const subscriptionRef = db.collection("membershipSubscriptions").doc(uid);
+    const billingAttempts = await db.collection("membershipBillingAttempts").where("ownerUid", "==", uid).get();
+    if (billingAttempts.docs.some((document) => document.data().status === "PROCESSING")) {
+      throw new HttpsError("aborted", "확인 중인 자동결제가 있습니다. 결제 결과가 반영된 뒤 다시 탈퇴해주세요.");
+    }
+    let encryptedBillingKeys: EncryptedSecret[] = [];
+    try {
+      await db.runTransaction(async (transaction) => {
+        const subscription = await transaction.get(subscriptionRef);
+        const data = subscription.data();
+        if (!subscription.exists || !data) return;
+        const leaseExpiresAt = data.billingLeaseExpiresAt instanceof Timestamp ? data.billingLeaseExpiresAt.toMillis() : 0;
+        if (leaseExpiresAt > Date.now()) throw new Error("BILLING_IN_PROGRESS");
+        encryptedBillingKeys = [data.billingKey, data.pendingBillingKey]
+          .filter((value): value is EncryptedSecret => Boolean(value && typeof value === "object"));
+        transaction.set(subscriptionRef, {
+          status: "canceled",
+          cancelAtPeriodEnd: true,
+          billingAttemptAt: null,
+          accountDeletionStartedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === "BILLING_IN_PROGRESS") {
+        throw new HttpsError("aborted", "자동결제를 처리 중입니다. 잠시 후 결제 상태를 확인한 뒤 다시 탈퇴해주세요.");
+      }
+      throw error;
+    }
+    for (const encryptedKey of encryptedBillingKeys) {
+      let billingKey = "";
+      try {
+        billingKey = decryptSecret(encryptedKey, tossBillingEncryptionKey.value());
+        const tossResponse = await fetch(`https://api.tosspayments.com/v1/billing/${encodeURIComponent(billingKey)}`, {
+          method: "DELETE",
+          headers: {Authorization: `Basic ${Buffer.from(`${tossBillingSecretKey.value()}:`, "utf8").toString("base64")}`},
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (!tossResponse.ok && tossResponse.status !== 404) throw new Error(`TOSS_BILLING_DELETE_${tossResponse.status}`);
+      } catch (error) {
+        await subscriptionRef.set({
+          billingKeyDeletionPending: true,
+          lastErrorCode: error instanceof Error ? cleanString(error.message, 80) : "BILLING_KEY_DELETE_FAILED",
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+        logger.error("Account deletion stopped because billing key deletion failed", {
+          uid,
+          error: error instanceof Error ? error.name : "unknown",
+        });
+        throw new HttpsError("unavailable", "자동결제 해지를 확인하지 못해 탈퇴를 중단했습니다. 잠시 후 다시 시도해주세요.");
+      }
+    }
+
     const userRef = db.collection("users").doc(uid);
-    const [userSnapshot, usernameSnapshot, publicProfileSnapshot, identitySnapshot, bugReportSnapshot] = await Promise.all([
+    const [userSnapshot, usernameSnapshot, publicProfileSnapshot, identitySnapshot, bugReportSnapshot, instagramSnapshot, kakaoSnapshot] = await Promise.all([
       userRef.get(),
       db.collection("usernames").where("uid", "==", uid).get(),
       db.collection("publicProfiles").where("ownerUid", "==", uid).get(),
       db.collection("oauthIdentities").where("uid", "==", uid).get(),
       db.collection("bugReports").where("uid", "==", uid).get(),
+      db.collection("instagramConnections").where("uid", "==", uid).get(),
+      db.collection("kakaoAlimtalkConnections").where("uid", "==", uid).get(),
     ]);
 
     const profileIds = new Set<string>([uid]);
@@ -815,9 +1111,13 @@ export const deleteMyAccount = onCall(
     identitySnapshot.docs.forEach((document) => batch.delete(document.ref));
     bugReportSnapshot.docs.forEach((document) => batch.delete(document.ref));
     for (const profileId of profileIds) batch.delete(db.collection("publicProfiles").doc(profileId));
+    instagramSnapshot.docs.forEach((document) => batch.delete(document.ref));
+    kakaoSnapshot.docs.forEach((document) => batch.delete(document.ref));
+    batch.delete(db.collection("kakaoAlimtalkConnections").doc(uid));
     batch.delete(db.collection("instagramConnections").doc(uid));
     batch.delete(db.collection("customerDataUsage").doc(uid));
     batch.delete(db.collection("betaMembers").doc(uid));
+    batch.delete(subscriptionRef);
     await batch.commit();
 
     // Guestbook content lives in top-level collections rather than beneath the
@@ -860,6 +1160,7 @@ export const deleteMyAccount = onCall(
     await Promise.all([
       db.recursiveDelete(userRef),
       db.recursiveDelete(db.collection("analytics").doc(uid)),
+      db.recursiveDelete(db.collection("customerDataUsage").doc(uid)),
     ]);
 
     const bucket = getStorage().bucket();
@@ -890,9 +1191,9 @@ export const listCustomerData = onCall(
   {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20},
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
-    const userSnapshot = await db.collection("users").doc(request.auth.uid).get();
-    const {entitlements} = entitlementsForUser(userSnapshot.data());
-    const snapshot = await db.collection("users").doc(request.auth.uid)
+    const {profileId, userData} = await requireProfile(request.auth.uid, request.data?.profileId);
+    const {entitlements} = entitlementsForUser(userData);
+    const snapshot = await db.doc(privateProfilePath(request.auth.uid, profileId))
       .collection("collected_customer_data")
       .limit(entitlements.maxCustomerRecords)
       .get();
@@ -920,10 +1221,11 @@ export const removeCustomerData = onCall(
   {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20},
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId} = await requireProfile(request.auth.uid, request.data?.profileId);
     const id = cleanString(request.data?.id, 128);
     if (!/^[A-Za-z0-9]{6,128}$/.test(id)) throw new HttpsError("invalid-argument", "삭제할 고객 정보를 확인해주세요.");
-    const entryRef = db.collection("users").doc(request.auth.uid).collection("collected_customer_data").doc(id);
-    const usageRef = db.collection("customerDataUsage").doc(request.auth.uid);
+    const entryRef = db.doc(privateProfilePath(request.auth.uid, profileId)).collection("collected_customer_data").doc(id);
+    const usageRef = db.doc(profileDocumentPath("customerDataUsage", request.auth.uid, profileId));
     await db.runTransaction(async (transaction) => {
       const [entrySnapshot, usageSnapshot] = await Promise.all([
         transaction.get(entryRef),
@@ -941,13 +1243,57 @@ export const removeCustomerData = onCall(
   },
 );
 
+const requireProfile = async (uid: string, requestedProfileId: unknown) => {
+  let profileId: string;
+  try {
+    profileId = profileIdFromRequest(requestedProfileId);
+  } catch (error) {
+    throw new HttpsError("invalid-argument", (error as Error).message);
+  }
+  const snapshot = await db.collection("users").doc(uid).get();
+  if (!ownsProfile(snapshot.data(), profileId)) {
+    throw new HttpsError("not-found", "프로필을 찾을 수 없습니다. 프로필을 먼저 저장해주세요.");
+  }
+  return {profileId, userData: snapshot.data()};
+};
+
+// Never derive this scope from the account's activeProfileId; another tab can
+// change it while OAuth or a data request is still in flight.
+const requireInstagramProfile = async (uid: string, requestedProfileId: unknown) => {
+  const {profileId} = await requireProfile(uid, requestedProfileId);
+  return {profileId, connectionRef: db.collection("instagramConnections").doc(instagramConnectionId(uid, profileId))};
+};
+
+const publicProfileScope = async (uid: string, targetUsername: unknown) => {
+  const username = cleanString(targetUsername, 30).toLowerCase();
+  let profileId = "primary";
+  let publicId = `${uid}_primary`;
+  if (targetUsername !== undefined) {
+    if (!/^[\p{L}\p{N}._-]{3,30}$/u.test(username)) throw new HttpsError("invalid-argument", "프로필 주소를 확인해주세요.");
+    const index = await db.collection("usernames").doc(username).get();
+    if (!index.exists || index.data()?.uid !== uid) {
+      throw new HttpsError("not-found", "공개 프로필을 찾을 수 없습니다.");
+    }
+    profileId = profileIdFromRequest(index.data()?.profileId);
+    publicId = cleanString(index.data()?.publicProfileId || uid, 256);
+  }
+  let snapshot = await db.collection("publicProfiles").doc(publicId).get();
+  if (!snapshot.exists && targetUsername === undefined) {
+    snapshot = await db.collection("publicProfiles").doc(uid).get();
+  }
+  if (!snapshot.exists || snapshot.data()?.ownerUid !== uid || snapshot.data()?.planPaused === true) {
+    throw new HttpsError("not-found", "공개 프로필을 찾을 수 없습니다.");
+  }
+  return {profileId, data: snapshot.data()!};
+};
+
 const requireInstagramPlan = async (uid: string) => {
   return instagramEntitlementsForUid(uid);
 };
 
-const reserveInstagramDelivery = async (uid: string, monthlyLimit: number | null) => {
+const reserveInstagramDelivery = async (uid: string, monthlyLimit: number | null, profileId: string) => {
   const month = new Date().toISOString().slice(0, 7);
-  const usageRef = db.collection("instagramAutomationUsage").doc(`${uid}_${month}`);
+  const usageRef = db.doc(profileDocumentPath("instagramAutomationUsage", `${uid}_${month}`, profileId));
   return db.runTransaction(async (transaction) => {
     const snapshot = await transaction.get(usageRef);
     const count = Number(snapshot.data()?.count || 0);
@@ -1012,33 +1358,14 @@ const findVerifiedAccount = (
   username?: string,
 ): BankTransferAccount | null => {
   if (!userData) return null;
-  const workspaces = Array.isArray(userData.profileWorkspaces) ? userData.profileWorkspaces : [];
-  const workspace = username ? workspaces.find((candidate: unknown) => {
-    if (!candidate || typeof candidate !== "object") return false;
-    const profile = (candidate as {profile?: {username?: unknown}}).profile;
-    return typeof profile?.username === "string" && profile.username.trim().toLowerCase() === username;
-  }) as {profile?: {verifiedAccount?: Record<string, unknown>}} | undefined : undefined;
-  const account = workspace?.profile?.verifiedAccount || userData.profile?.verifiedAccount;
+  const account = username
+    ? privateWorkspaceForUsername(userData, username)?.profile?.verifiedAccount
+    : userData.profile?.verifiedAccount;
   const bankName = cleanString(account?.bankName, 50);
   const accountNumber = cleanString(account?.accountNumber, 40).replace(/[^0-9-]/g, "");
   const accountOwnerName = cleanString(account?.accountOwnerName, 50);
   if (!bankName || !accountNumber || !accountOwnerName || account?.accountConnected !== true) return null;
   return {bankName, accountNumber, accountOwnerName};
-};
-
-const getPlatformBankAccount = async (): Promise<BankTransferAccount | null> => {
-  const settings = await db.collection("platformSettings").doc("payment").get();
-  const configured = settings.data()?.bankTransfer;
-  const configuredAccount = findVerifiedAccount({profile: {verifiedAccount: configured}});
-  if (configuredAccount) return configuredAccount;
-  try {
-    const administrator = await getAuth().getUserByEmail("brownrice0916@gmail.com");
-    const user = await db.collection("users").doc(administrator.uid).get();
-    return findVerifiedAccount(user.data());
-  } catch (error) {
-    logger.warn("Platform bank account is not configured", {error});
-    return null;
-  }
 };
 
 const bankTransferExpiresAt = () => Timestamp.fromMillis(Date.now() + 24 * 60 * 60 * 1000);
@@ -1075,7 +1402,7 @@ const requestTossBankVerification = async (
   path: string,
   body: Record<string, string>,
 ): Promise<TossBankVerificationResponse> => {
-  const secretKey = tossSecretKey.value();
+  const secretKey = tossAccountVerificationSecretKey.value();
   if (!secretKey) throw new HttpsError("failed-precondition", "토스 계좌인증 키가 설정되지 않았습니다.");
   const authorization = Buffer.from(`${secretKey}:`, "utf8").toString("base64");
   const tossResponse = await fetch(`https://api.tosspayments.com${path}`, {
@@ -1111,7 +1438,7 @@ export const verifyTossBankAccount = onCall(
     region: "asia-northeast3",
     memory: "256MiB",
     timeoutSeconds: 20,
-    secrets: [tossSecretKey],
+    secrets: [tossAccountVerificationSecretKey],
   },
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
@@ -1137,27 +1464,23 @@ export const verifyTossBankAccount = onCall(
     if ((verification.entityBody?.isValid ?? verification.isValid) !== true) {
       throw new HttpsError("failed-precondition", "계좌번호와 소유자 정보가 일치하지 않습니다.");
     }
-    const verifiedHolderName = cleanString(
-      verification.entityBody?.holderName ?? verification.holderName,
-      50,
-    );
-    const normalizeHolderName = (value: string) => value.replace(/\s+/g, "").toLocaleLowerCase("ko-KR");
-    if (!verifiedHolderName || normalizeHolderName(verifiedHolderName) !== normalizeHolderName(holderName)) {
-      throw new HttpsError("failed-precondition", "입력한 예금주명과 인증된 예금주명이 일치하지 않습니다.");
-    }
+    // verify-holder-real-name validates the submitted holder name and identity
+    // together, but its success response only guarantees `isValid: true`.
+    // It does not guarantee that a canonical holderName is returned.
+    const verifiedHolderName = holderName;
+
+    await db.collection("users").doc(request.auth.uid).set({
+      payoutAccountVerification: {
+        bankName,
+        accountNumber,
+        holderName: verifiedHolderName,
+        verifiedAt: FieldValue.serverTimestamp(),
+      },
+    }, {merge: true});
 
     return {holderName: verifiedHolderName};
   },
 );
-
-const isValidBusinessRegistrationNumber = (value: string) => {
-  const digits = value.replace(/\D/g, "");
-  if (!/^\d{10}$/.test(digits)) return false;
-  const weights = [1, 3, 7, 1, 3, 7, 1, 3, 5];
-  const sum = weights.reduce((total, weight, index) => total + Number(digits[index]) * weight, 0)
-    + Math.floor((Number(digits[8]) * 5) / 10);
-  return (10 - (sum % 10)) % 10 === Number(digits[9]);
-};
 
 const sellerVerificationResponse = (data: FirebaseFirestore.DocumentData | undefined) => {
   const verification = data?.sellerVerification || {};
@@ -1165,7 +1488,7 @@ const sellerVerificationResponse = (data: FirebaseFirestore.DocumentData | undef
     status: ["pending", "approved", "rejected"].includes(verification.status)
       ? verification.status
       : "not_submitted",
-    sellerType: verification.sellerType === "individual_creator" ? "individual_creator" : "business",
+    sellerType: "individual_creator" as const,
     businessRegistrationNumber: cleanString(verification.businessRegistrationNumber, 10),
     businessName: cleanString(verification.businessName, 100),
     representativeName: cleanString(verification.representativeName, 50),
@@ -1193,23 +1516,36 @@ const sellerVerificationResponse = (data: FirebaseFirestore.DocumentData | undef
 export const getSellerVerification = onCall(betaCallableOptions, async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
   const snapshot = await db.collection("users").doc(request.auth.uid).get();
-  return sellerVerificationResponse(snapshot.data());
+  const verification = sellerVerificationResponse(snapshot.data());
+  const checkoutAvailability = verification.status === "approved" ? "internal" : "external_only";
+  const publicProfiles = await db.collection("publicProfiles").where("ownerUid", "==", request.auth.uid).get();
+  if (!publicProfiles.empty) {
+    const batch = db.batch();
+    publicProfiles.docs.forEach((profile) => {
+      if (profile.data()?.profile?.storefront) {
+        batch.update(profile.ref, {
+          "profile.storefront.checkoutAvailability": checkoutAvailability,
+          "profile.storefront.sellerVerificationStatus": verification.status,
+        });
+      }
+    });
+    await batch.commit();
+  }
+  return verification;
 });
 
 export const submitSellerVerification = onCall(betaCallableOptions, async (request) => {
   if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
-  const sellerType = request.data?.sellerType === "individual_creator" ? "individual_creator" : "business";
-  const businessRegistrationNumber = cleanString(request.data?.businessRegistrationNumber, 20).replace(/\D/g, "");
   const application = {
-    sellerType,
-    businessRegistrationNumber,
-    businessName: cleanString(request.data?.businessName, 100),
+    sellerType: "individual_creator" as const,
+    businessRegistrationNumber: "",
+    businessName: "",
     representativeName: cleanString(request.data?.representativeName, 50),
-    businessAddress: cleanString(request.data?.businessAddress, 300),
+    businessAddress: "",
     contactPhone: cleanString(request.data?.contactPhone, 30),
     contactEmail: cleanString(request.data?.contactEmail, 100),
-    mailOrderRegistrationNumber: cleanString(request.data?.mailOrderRegistrationNumber, 100),
-    mailOrderExemptionReason: cleanString(request.data?.mailOrderExemptionReason, 300),
+    mailOrderRegistrationNumber: "",
+    mailOrderExemptionReason: "",
     bankName: cleanString(request.data?.bankName, 50),
     accountHolder: cleanString(request.data?.accountHolder, 50),
     accountNumber: cleanString(request.data?.accountNumber, 30).replace(/\D/g, ""),
@@ -1221,39 +1557,440 @@ export const submitSellerVerification = onCall(betaCallableOptions, async (reque
     creatorBusinessTransitionAgreed: request.data?.creatorBusinessTransitionAgreed === true,
     creatorTaxResponsibilityAgreed: request.data?.creatorTaxResponsibilityAgreed === true,
   };
-  if (sellerType === "business" && !isValidBusinessRegistrationNumber(businessRegistrationNumber)) {
-    throw new HttpsError("invalid-argument", "유효한 사업자등록번호를 입력해주세요.");
-  }
   if (!application.representativeName || !/^\S+@\S+\.\S+$/.test(application.contactEmail)
     || !/^\d{9,15}$/.test(application.contactPhone.replace(/\D/g, ""))
     || !application.bankName || !application.accountHolder || application.accountNumber.length < 8
     || !application.shippingPolicy) {
     throw new HttpsError("invalid-argument", "판매자, 연락처, 정산 및 판매 정책 정보를 모두 확인해주세요.");
   }
-  if (sellerType === "business" && (!application.businessName || !application.businessAddress
-    || (!application.mailOrderRegistrationNumber && !application.mailOrderExemptionReason))) {
-    throw new HttpsError("invalid-argument", "사업자와 통신판매업 정보를 모두 확인해주세요.");
-  }
-  if (sellerType === "individual_creator" && (!application.creatorDigitalOnlyAgreed
-    || !application.creatorBusinessTransitionAgreed || !application.creatorTaxResponsibilityAgreed)) {
-    throw new HttpsError("failed-precondition", "개인 크리에이터 판매 조건을 모두 확인해주세요.");
+  if (!application.creatorDigitalOnlyAgreed
+    || !application.creatorBusinessTransitionAgreed || !application.creatorTaxResponsibilityAgreed) {
+    throw new HttpsError("failed-precondition", "크리에이터 판매 조건을 모두 확인해주세요.");
   }
   if (!application.prohibitedGoodsAgreed || !application.privacyTermsAgreed || !application.sellerTermsAgreed) {
     throw new HttpsError("failed-precondition", "판매자 필수 동의 항목을 모두 확인해주세요.");
   }
   const ref = db.collection("users").doc(request.auth.uid);
-  await ref.set({
+  const current = await ref.get();
+  const userData = current.data() || {};
+  const verifiedAccount = userData.payoutAccountVerification || {};
+  const normalizeAccountHolder = (value: unknown) => cleanString(value, 50).replace(/\s+/g, "").toLocaleLowerCase("ko-KR");
+  if (cleanString(verifiedAccount.bankName, 50) !== application.bankName
+    || cleanString(verifiedAccount.accountNumber, 30).replace(/\D/g, "") !== application.accountNumber
+    || normalizeAccountHolder(verifiedAccount.holderName) !== normalizeAccountHolder(application.accountHolder)) {
+    throw new HttpsError("failed-precondition", "정산 계좌의 예금주 인증을 완료해주세요.");
+  }
+  const approvedSellerFields = {
+    sellerName: application.representativeName,
+    sellerType: application.sellerType,
+    representativeName: application.representativeName,
+    businessRegistrationNumber: "",
+    businessAddress: "",
+    mailOrderRegistrationNumber: "",
+    mailOrderExemptionReason: "",
+    contactEmail: application.contactEmail,
+    contactPhone: application.contactPhone,
+    shippingPolicy: application.shippingPolicy,
+    checkoutAvailability: "internal",
+    sellerVerificationStatus: "approved",
+  };
+  const profileWorkspaces = Array.isArray(userData.profileWorkspaces)
+    ? userData.profileWorkspaces.map((workspace: FirebaseFirestore.DocumentData) => ({
+      ...workspace,
+      profile: workspace?.profile?.storefront ? {
+        ...workspace.profile,
+        storefront: {...workspace.profile.storefront, ...approvedSellerFields},
+      } : workspace?.profile,
+    }))
+    : [];
+  const batch = db.batch();
+  batch.set(ref, {
     sellerVerification: {
       ...application,
-      status: "pending",
+      status: "approved",
       submittedAt: FieldValue.serverTimestamp(),
-      reviewedAt: FieldValue.delete(),
+      reviewedAt: FieldValue.serverTimestamp(),
       rejectionReason: FieldValue.delete(),
     },
+    ...(userData.tossPayoutSeller?.id ? {tossPayoutSeller: {
+      ...userData.tossPayoutSeller,
+      needsSync: true,
+      updatedAt: FieldValue.serverTimestamp(),
+    }} : {}),
+    ...(profileWorkspaces.length > 0 ? {profileWorkspaces} : {}),
+    ...(userData.profile?.storefront ? {profile: {
+      ...userData.profile,
+      storefront: {...userData.profile.storefront, ...approvedSellerFields},
+    }} : {}),
   }, {merge: true});
+  const publicProfiles = await db.collection("publicProfiles").where("ownerUid", "==", request.auth.uid).get();
+  publicProfiles.docs.forEach((profile) => {
+    if (profile.data()?.profile?.storefront) {
+      batch.update(profile.ref, {"profile.storefront": {
+        ...profile.data().profile.storefront,
+        ...approvedSellerFields,
+      }});
+    }
+  });
+  await batch.commit();
   const updated = await ref.get();
   return sellerVerificationResponse(updated.data());
 });
+
+const encryptedPayoutResponse = <T>(payload: unknown, securityKey: string): T => {
+  const encrypted = typeof payload === "string"
+    ? payload
+    : cleanString((payload as {data?: unknown} | null)?.data, 20000);
+  if (!encrypted) throw new Error("INVALID_ENCRYPTED_PAYOUT_RESPONSE");
+  return decryptTossPayoutBody<T>(encrypted, securityKey);
+};
+
+const requestEncryptedPayoutApi = async <T>(
+  path: string,
+  body: unknown,
+  secretKey: string,
+  securityKey: string,
+  idempotencyKey?: string,
+): Promise<T> => {
+  const encrypted = encryptTossPayoutBody(body, securityKey);
+  const tossResponse = await fetch(`${TOSS_PAYOUT_API_ORIGIN}${path}`, {
+    method: "POST",
+    headers: {
+      Authorization: basicAuthorization(secretKey),
+      "Content-Type": "application/json",
+      "TossPayments-api-security-mode": "ENCRYPTION",
+      ...(idempotencyKey ? {"Idempotency-Key": idempotencyKey} : {}),
+    },
+    body: JSON.stringify({data: encrypted}),
+  });
+  const raw = await tossResponse.text();
+  let parsed: unknown = raw;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // Some payout responses can contain the compact JWE as plain text.
+  }
+  let result: T;
+  try {
+    result = encryptedPayoutResponse<T>(parsed, securityKey);
+  } catch (error) {
+    logger.error("Unable to decrypt Toss payout response", {path, status: tossResponse.status, error});
+    throw new Error(tossResponse.ok ? "INVALID_PAYOUT_RESPONSE" : "PAYOUT_API_ERROR");
+  }
+  if (!tossResponse.ok) {
+    const apiError = result as {code?: unknown; message?: unknown; error?: {code?: unknown; message?: unknown}};
+    const code = cleanString(apiError.error?.code ?? apiError.code, 100) || "PAYOUT_API_ERROR";
+    const message = cleanString(apiError.error?.message ?? apiError.message, 300) || "토스 지급대행 요청을 처리하지 못했습니다.";
+    const cause = new Error(code);
+    Object.assign(cause, {userMessage: message, httpStatus: tossResponse.status});
+    throw cause;
+  }
+  return result;
+};
+
+const payoutStatusResponse = async (uid: string) => {
+  const userSnapshot = await db.collection("users").doc(uid).get();
+  const seller = userSnapshot.data()?.tossPayoutSeller || {};
+  const ledgerSnapshot = await db.collection("platformFeeLedger").where("ownerUid", "==", uid).get();
+  const summary = {holding: 0, ready: 0, processing: 0, completed: 0, reviewRequired: 0};
+  const now = Date.now();
+  ledgerSnapshot.docs.forEach((document) => {
+    const data = document.data();
+    const amount = Number(data.payoutAmount ?? data.sellerNetAmount ?? 0);
+    if (!Number.isSafeInteger(amount) || amount < 1) return;
+    if (data.payoutStatus === "completed") summary.completed += amount;
+    else if (["requested", "in_progress"].includes(data.payoutStatus)) summary.processing += amount;
+    else if (data.payoutStatus === "review_required") summary.reviewRequired += amount;
+    else if (data.payoutStatus === "holding") {
+      const eligibleAt = data.payoutEligibleAt instanceof Timestamp ? data.payoutEligibleAt.toMillis() : Number.POSITIVE_INFINITY;
+      if (eligibleAt <= now) summary.ready += amount;
+      else summary.holding += amount;
+    }
+  });
+  return {
+    configured: seller.id ? true : false,
+    sellerId: cleanString(seller.id, 40),
+    refSellerId: cleanString(seller.refSellerId, 20),
+    status: cleanString(seller.status, 30) || "NOT_REGISTERED",
+    needsSync: seller.needsSync === true,
+    identityVerificationRequired: seller.status === "APPROVAL_REQUIRED",
+    canReceivePayout: sellerCanReceivePayout(seller.status),
+    summary,
+  };
+};
+
+export const getTossPayoutStatus = onCall(betaCallableOptions, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+  return payoutStatusResponse(request.auth.uid);
+});
+
+export const registerTossPayoutSeller = onCall(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    secrets: [tossPayoutSecretKey, tossPayoutSecurityKey],
+  },
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const ref = db.collection("users").doc(request.auth.uid);
+    const snapshot = await ref.get();
+    const userData = snapshot.data() || {};
+    const verification = sellerVerificationResponse(userData);
+    if (verification.status !== "approved") {
+      throw new HttpsError("failed-precondition", "판매자 정보와 정산 계좌 인증을 먼저 완료해주세요.");
+    }
+    if (userData.tossPayoutSeller?.id && userData.tossPayoutSeller?.needsSync !== true) {
+      return payoutStatusResponse(request.auth.uid);
+    }
+    if (userData.tossPayoutSeller?.id) {
+      throw new HttpsError("failed-precondition", "변경된 판매자 정보는 토스 셀러 수정 연동이 필요합니다. 관리자에게 문의해주세요.");
+    }
+    const bankCode = tossBankCodes[verification.bankName];
+    if (!bankCode) throw new HttpsError("failed-precondition", "지급대행에서 지원하는 정산 은행인지 확인해주세요.");
+
+    type TossSeller = {id?: string; refSellerId?: string; status?: string};
+    let response: TossSeller | {entityBody?: TossSeller};
+    try {
+      response = await requestEncryptedPayoutApi<TossSeller | {entityBody?: TossSeller}>(
+        "/v2/sellers",
+        {
+          refSellerId: refSellerIdFor(request.auth.uid),
+          businessType: "INDIVIDUAL",
+          individual: {
+            name: verification.representativeName,
+            email: verification.contactEmail,
+            phone: verification.contactPhone.replace(/\D/g, ""),
+          },
+          account: {
+            bankCode,
+            accountNumber: verification.accountNumber.replace(/\D/g, ""),
+            holderName: verification.accountHolder,
+          },
+          metadata: {linkzipUid: request.auth.uid},
+        },
+        tossPayoutSecretKey.value(),
+        tossPayoutSecurityKey.value(),
+        `seller-${refSellerIdFor(request.auth.uid)}`,
+      );
+    } catch (error) {
+      logger.error("Toss payout seller registration failed", {uid: request.auth.uid, error});
+      const message = cleanString((error as {userMessage?: unknown})?.userMessage, 300);
+      throw new HttpsError("failed-precondition", message || "지급대행 셀러를 등록하지 못했습니다. 계약과 지급대행 API 키를 확인해주세요.");
+    }
+    const seller: TossSeller | undefined = "entityBody" in response
+      ? response.entityBody
+      : response as TossSeller;
+    if (!seller?.id || !seller.status) throw new HttpsError("internal", "토스 셀러 등록 결과를 확인하지 못했습니다.");
+    await ref.set({
+      tossPayoutSeller: {
+        id: seller.id,
+        refSellerId: seller.refSellerId || refSellerIdFor(request.auth.uid),
+        status: seller.status,
+        needsSync: false,
+        registeredAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+    }, {merge: true});
+    return payoutStatusResponse(request.auth.uid);
+  },
+);
+
+export const requestTossPayoutForOrder = onCall(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    secrets: [tossPayoutSecretKey, tossPayoutSecurityKey],
+  },
+  async (request) => {
+    requireSiteAdmin(request);
+    const orderNumber = cleanString(request.data?.orderNumber, 64).toUpperCase();
+    if (!/^LZ-\d{8}-[A-F0-9]{10}$/.test(orderNumber)) throw new HttpsError("invalid-argument", "주문번호를 확인해주세요.");
+    const ledgerRef = db.collection("platformFeeLedger").doc(orderNumber);
+    const ledgerSnapshot = await ledgerRef.get();
+    const ledger = ledgerSnapshot.data();
+    if (!ledgerSnapshot.exists || !ledger || ledger.paymentProvider !== "toss" || ledger.kind !== "sales") {
+      throw new HttpsError("not-found", "지급 가능한 주문 정산 원장을 찾지 못했습니다.");
+    }
+    if (!["holding", "failed"].includes(ledger.payoutStatus)) {
+      throw new HttpsError("failed-precondition", "이미 지급이 진행됐거나 별도 확인이 필요한 주문입니다.");
+    }
+    const eligibleAt = ledger.payoutEligibleAt instanceof Timestamp ? ledger.payoutEligibleAt.toMillis() : Number.POSITIVE_INFINITY;
+    if (eligibleAt > Date.now()) throw new HttpsError("failed-precondition", "환불 보호기간이 끝난 뒤 지급할 수 있습니다.");
+    const ownerUid = cleanString(ledger.ownerUid, 128);
+    const sellerSnapshot = await db.collection("users").doc(ownerUid).get();
+    const seller = sellerSnapshot.data()?.tossPayoutSeller || {};
+    if (!seller.id || !sellerCanReceivePayout(seller.status) || seller.needsSync === true) {
+      throw new HttpsError("failed-precondition", "셀러 본인인증과 최신 정산정보 연동을 완료해주세요.");
+    }
+    let payoutAmount: number;
+    try {
+      payoutAmount = payoutAmountAfterRefund(
+        Number(ledger.sellerNetAmount || 0),
+        Number(ledger.grossAmount || 0),
+        Number(ledger.refundedAmount || 0),
+      );
+    } catch {
+      throw new HttpsError("failed-precondition", "정산 금액 원장을 확인해주세요.");
+    }
+    if (payoutAmount < 1) throw new HttpsError("failed-precondition", "지급할 정산금이 없습니다.");
+    const refPayoutId = refPayoutIdFor(orderNumber);
+    const balanceResponse = await fetch(`${TOSS_PAYOUT_API_ORIGIN}/v2/balances`, {
+      headers: {Authorization: basicAuthorization(tossPayoutSecretKey.value())},
+    });
+    const balancePayload = await balanceResponse.json().catch(() => ({})) as {
+      entityBody?: {availableAmount?: {value?: unknown}};
+      availableAmount?: {value?: unknown};
+      message?: unknown;
+    };
+    if (!balanceResponse.ok) {
+      throw new HttpsError("failed-precondition", cleanString(balancePayload.message, 300) || "토스 정산 잔액을 확인하지 못했습니다.");
+    }
+    const availableAmount = Number(balancePayload.entityBody?.availableAmount?.value ?? balancePayload.availableAmount?.value ?? 0);
+    if (!Number.isSafeInteger(availableAmount) || availableAmount < payoutAmount) {
+      throw new HttpsError("failed-precondition", "현재 지급 가능한 토스 정산 잔액이 부족합니다.");
+    }
+    try {
+      await db.runTransaction(async (transaction) => {
+        const current = await transaction.get(ledgerRef);
+        const data = current.data();
+        if (!current.exists || !data || !["holding", "failed"].includes(data.payoutStatus)) {
+          throw new Error("PAYOUT_ALREADY_CLAIMED");
+        }
+        const currentAmount = payoutAmountAfterRefund(
+          Number(data.sellerNetAmount || 0),
+          Number(data.grossAmount || 0),
+          Number(data.refundedAmount || 0),
+        );
+        if (currentAmount !== payoutAmount || currentAmount < 1) throw new Error("PAYOUT_LEDGER_CHANGED");
+        transaction.set(ledgerRef, {
+          payoutStatus: "requesting",
+          payoutAmount,
+          refPayoutId,
+          payoutRequestedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      if (code === "PAYOUT_ALREADY_CLAIMED") {
+        throw new HttpsError("aborted", "다른 정산 요청이 이미 이 주문을 처리하고 있습니다.");
+      }
+      if (code === "PAYOUT_LEDGER_CHANGED" || code === "INVALID_PAYOUT_AMOUNTS") {
+        throw new HttpsError("failed-precondition", "환불 반영 후 정산 금액이 변경되었습니다. 새로고침 후 다시 확인해주세요.");
+      }
+      throw error;
+    }
+    type TossPayout = {id?: string; refPayoutId?: string; status?: string; payoutDate?: string};
+    try {
+      const response = await requestEncryptedPayoutApi<TossPayout | {entityBody?: {items?: TossPayout[]}}>(
+        "/v2/payouts",
+        [{
+          refPayoutId,
+          destination: seller.id,
+          scheduleType: "EXPRESS",
+          amount: {currency: "KRW", value: payoutAmount},
+          transactionDescription: "링크집정산",
+          metadata: {orderNumber, ownerUid},
+        }],
+        tossPayoutSecretKey.value(),
+        tossPayoutSecurityKey.value(),
+        refPayoutId,
+      );
+      const payout: TossPayout | undefined = "entityBody" in response
+        ? response.entityBody?.items?.[0]
+        : response as TossPayout;
+      if (!payout?.id || !payout.status) throw new Error("INVALID_PAYOUT_RESPONSE");
+      await ledgerRef.set({
+        tossPayoutId: payout.id,
+        payoutStatus: payout.status === "IN_PROGRESS" ? "in_progress" : "requested",
+        payoutProviderStatus: payout.status,
+        payoutDate: payout.payoutDate || null,
+        payoutUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      return {orderNumber, payoutAmount, status: payout.status};
+    } catch (error) {
+      await ledgerRef.set({
+        payoutStatus: "failed",
+        payoutLastError: cleanString((error as {userMessage?: unknown})?.userMessage, 300) || "지급대행 요청 실패",
+        payoutUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      throw new HttpsError("failed-precondition", cleanString((error as {userMessage?: unknown})?.userMessage, 300) || "지급대행 요청에 실패했습니다. 원인을 확인한 뒤 같은 주문번호로 다시 시도해주세요.");
+    }
+  },
+);
+
+export const tossPayoutWebhook = onRequest(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 20,
+    invoker: "public",
+    secrets: [tossPayoutSecurityKey],
+  },
+  async (request, response) => {
+    if (request.method !== "POST") {
+      response.status(405).send("Method Not Allowed");
+      return;
+    }
+    const transmissionTime = cleanString(request.header("tosspayments-webhook-transmission-time"), 100);
+    const signature = cleanString(request.header("tosspayments-webhook-signature"), 1000);
+    if (!verifyTossPayoutWebhook({
+      rawBody: request.rawBody,
+      transmissionTime,
+      signature,
+      hexKey: tossPayoutSecurityKey.value(),
+    })) {
+      response.status(401).send("Invalid signature");
+      return;
+    }
+    const eventType = cleanString(request.body?.eventType, 40);
+    const eventId = cleanString(request.body?.eventId, 100);
+    const entity = request.body?.entityBody || {};
+    if (!eventId || !["seller.changed", "payout.changed"].includes(eventType)) {
+      response.status(400).send("Unsupported event");
+      return;
+    }
+    const eventRef = db.collection("tossPayoutWebhookEvents").doc(eventId);
+    if ((await eventRef.get()).exists) {
+      response.status(200).send("OK");
+      return;
+    }
+    if (eventType === "seller.changed") {
+      const sellerId = cleanString(entity.id, 40);
+      const users = await db.collection("users").where("tossPayoutSeller.id", "==", sellerId).limit(1).get();
+      if (!users.empty) {
+        await users.docs[0].ref.set({tossPayoutSeller: {
+          ...users.docs[0].data().tossPayoutSeller,
+          status: cleanString(entity.status, 30),
+          updatedAt: FieldValue.serverTimestamp(),
+        }}, {merge: true});
+      }
+    } else {
+      const payoutId = cleanString(entity.id, 40);
+      const refPayoutId = cleanString(entity.refPayoutId, 64);
+      let ledgers = payoutId
+        ? await db.collection("platformFeeLedger").where("tossPayoutId", "==", payoutId).limit(1).get()
+        : null;
+      if ((!ledgers || ledgers.empty) && refPayoutId) {
+        ledgers = await db.collection("platformFeeLedger").where("refPayoutId", "==", refPayoutId).limit(1).get();
+      }
+      if (ledgers && !ledgers.empty) {
+        const providerStatus = cleanString(entity.status, 30);
+        const payoutStatus = providerStatus === "COMPLETED" ? "completed" : providerStatus === "FAILED" ? "failed" : providerStatus.toLowerCase();
+        await ledgers.docs[0].ref.set({
+          payoutStatus,
+          payoutProviderStatus: providerStatus,
+          payoutLastError: cleanString(entity.error?.message, 300),
+          payoutUpdatedAt: FieldValue.serverTimestamp(),
+          ...(providerStatus === "COMPLETED" ? {collectionStatus: "settled", payoutCompletedAt: FieldValue.serverTimestamp()} : {}),
+        }, {merge: true});
+      }
+    }
+    await eventRef.set({eventType, receivedAt: FieldValue.serverTimestamp()});
+    response.status(200).send("OK");
+  },
+);
 
 export const setSellerVerificationStatus = onCall(betaCallableOptions, async (request) => {
   requireSiteAdmin(request);
@@ -1274,27 +2011,51 @@ export const setSellerVerificationStatus = onCall(betaCallableOptions, async (re
     "sellerVerification.reviewedAt": FieldValue.serverTimestamp(),
     "sellerVerification.rejectionReason": status === "rejected" ? rejectionReason : "",
   });
-  if (status === "rejected") {
+  {
     const userData = current.data() || {};
+    const verification = sellerVerificationResponse(userData);
+    const approvedSellerFields = status === "approved" ? {
+      sellerName: verification.representativeName,
+      sellerType: verification.sellerType,
+      representativeName: verification.representativeName,
+      businessRegistrationNumber: verification.businessRegistrationNumber,
+      businessAddress: verification.businessAddress,
+      mailOrderRegistrationNumber: verification.mailOrderRegistrationNumber,
+      mailOrderExemptionReason: verification.mailOrderExemptionReason,
+      contactEmail: verification.contactEmail,
+      contactPhone: verification.contactPhone,
+      shippingPolicy: verification.shippingPolicy,
+    } : {};
+    const checkoutAvailability = status === "approved" ? "internal" : "external_only";
     const profileWorkspaces = Array.isArray(userData.profileWorkspaces)
       ? userData.profileWorkspaces.map((workspace: FirebaseFirestore.DocumentData) => ({
         ...workspace,
         profile: workspace?.profile?.storefront ? {
           ...workspace.profile,
-          storefront: {...workspace.profile.storefront, checkoutAvailability: "external_only"},
+          storefront: {...workspace.profile.storefront, ...approvedSellerFields, checkoutAvailability, sellerVerificationStatus: status},
         } : workspace?.profile,
       }))
       : [];
     const privateUpdates: FirebaseFirestore.UpdateData<FirebaseFirestore.DocumentData> = {};
     if (profileWorkspaces.length > 0) privateUpdates.profileWorkspaces = profileWorkspaces;
     if (userData.profile?.storefront) {
-      privateUpdates["profile.storefront.checkoutAvailability"] = "external_only";
+      privateUpdates["profile.storefront"] = {
+        ...userData.profile.storefront,
+        ...approvedSellerFields,
+        checkoutAvailability,
+        sellerVerificationStatus: status,
+      };
     }
     if (Object.keys(privateUpdates).length > 0) batch.update(ref, privateUpdates);
     const publicProfiles = await db.collection("publicProfiles").where("ownerUid", "==", uid).get();
     publicProfiles.docs.forEach((profile) => {
       if (profile.data()?.profile?.storefront) {
-        batch.update(profile.ref, {"profile.storefront.checkoutAvailability": "external_only"});
+        batch.update(profile.ref, {"profile.storefront": {
+          ...profile.data().profile.storefront,
+          ...approvedSellerFields,
+          checkoutAvailability,
+          sellerVerificationStatus: status,
+        }});
       }
     });
   }
@@ -1616,14 +2377,23 @@ type PaidMembershipPlan = "standard" | "premium";
 type MembershipBillingCycle = "monthly" | "annual";
 
 const paidMembershipPlans: Record<PaidMembershipPlan, {name: string; monthlyPrice: number}> = {
-  standard: {name: "스탠다드", monthlyPrice: 3900},
-  premium: {name: "프리미엄", monthlyPrice: 9900},
+  standard: {name: "크리에이터", monthlyPrice: 1900},
+  premium: {name: "비즈니스", monthlyPrice: 5900},
 };
+const INSTAGRAM_DM_ADDON_AMOUNT = 1900;
+const INSTAGRAM_DM_ADDON_DELIVERIES = 2000;
+const INSTAGRAM_DM_ADDON_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 
 const createMembershipOrderNumber = () => {
   const now = new Date();
   const date = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}${String(now.getUTCDate()).padStart(2, "0")}`;
   return `MB-${date}-${randomBytes(5).toString("hex").toUpperCase()}`;
+};
+
+const createInstagramDmAddonOrderNumber = () => {
+  const now = new Date();
+  const date = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}${String(now.getUTCDate()).padStart(2, "0")}`;
+  return `DA-${date}-${randomBytes(5).toString("hex").toUpperCase()}`;
 };
 
 const requireAuthenticatedUid = async (request: Request) => {
@@ -1640,12 +2410,618 @@ const requireAuthenticatedUser = async (request: Request) => {
   return getAuth().verifyIdToken(match[1]);
 };
 
-const membershipPeriodEnd = (billingCycle: MembershipBillingCycle) => {
-  const end = new Date();
-  if (billingCycle === "annual") end.setUTCFullYear(end.getUTCFullYear() + 1);
-  else end.setUTCMonth(end.getUTCMonth() + 1);
-  return end;
+const optionalAuthenticatedUser = async (request: Request) => {
+  const authorization = request.get("authorization") || "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  try {
+    return await getAuth().verifyIdToken(match[1]);
+  } catch {
+    return null;
+  }
 };
+
+const membershipPeriodEnd = (billingCycle: MembershipBillingCycle) => {
+  return addBillingPeriodUtc(new Date(), billingCycle);
+};
+
+const membershipBillingAmount = (plan: {monthlyPrice: number}, billingCycle: MembershipBillingCycle) =>
+  billingCycle === "annual" ? plan.monthlyPrice * 10 : plan.monthlyPrice;
+
+const membershipBillingLabel = (billingCycle: MembershipBillingCycle) => billingCycle === "annual" ? "연간" : "월간";
+
+const tossBillingBasicAuthorization = () =>
+  `Basic ${Buffer.from(`${tossBillingSecretKey.value()}:`, "utf8").toString("base64")}`;
+
+const tossErrorDetails = (value: unknown) => {
+  const result = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  return {
+    code: cleanString(result.code, 80) || "UNKNOWN",
+    message: cleanString(result.message, 300) || "자동결제를 처리하지 못했습니다.",
+  };
+};
+
+const billingPaymentSummary = (billing: Record<string, unknown>) => {
+  const card = billing.card && typeof billing.card === "object" ? billing.card as Record<string, unknown> : {};
+  const company = cleanString(card.company || billing.cardCompany, 40);
+  const number = cleanString(card.number || billing.cardNumber, 30);
+  const lastFour = number.replace(/[^0-9]/g, "").slice(-4);
+  return [company, lastFour ? `끝 ${lastFour}` : ""].filter(Boolean).join(" · ") || "등록된 카드";
+};
+
+const requestTossBillingCharge = async (input: {
+  billingKey: string;
+  customerKey: string;
+  amount: number;
+  orderId: string;
+  orderName: string;
+  idempotencyKey: string;
+  customerEmail?: string;
+  customerName?: string;
+}) => {
+  let response: globalThis.Response;
+  try {
+    response = await fetch(`https://api.tosspayments.com/v1/billing/${encodeURIComponent(input.billingKey)}`, {
+      method: "POST",
+      headers: {
+        Authorization: tossBillingBasicAuthorization(),
+        "Content-Type": "application/json",
+        "Idempotency-Key": input.idempotencyKey,
+      },
+      body: JSON.stringify({
+        customerKey: input.customerKey,
+        amount: input.amount,
+        orderId: input.orderId,
+        orderName: input.orderName,
+        ...(input.customerEmail ? {customerEmail: input.customerEmail} : {}),
+        ...(input.customerName ? {customerName: input.customerName} : {}),
+      }),
+      signal: AbortSignal.timeout(65_000),
+    });
+  } catch (error) {
+    return {ok: false as const, retryable: true, status: 502, result: {}, error};
+  }
+  const result = await response.json().catch(() => ({})) as Record<string, unknown>;
+  return {
+    ok: response.ok,
+    retryable: isTossConfirmationOutcomeUncertain(response.status, result.code),
+    status: response.status,
+    result,
+  };
+};
+
+export const createTossMembershipBillingAuthorization = onRequest(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 20,
+    invoker: "public",
+    secrets: [tossBillingSecretKey],
+  },
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let user: Awaited<ReturnType<typeof requireAuthenticatedUser>>;
+    try {
+      user = await requireAuthenticatedUser(request);
+    } catch {
+      response.status(401).json({message: "로그인 후 플랜을 신청해주세요."});
+      return;
+    }
+    if (!canUseTossSecretForOrigin(request.get("origin") || "", tossBillingSecretKey.value())) {
+      response.status(503).json({message: "현재 환경의 자동결제 키 설정이 올바르지 않습니다."});
+      return;
+    }
+    const planId = cleanString(request.body?.planId, 20) as PaidMembershipPlan;
+    const requestedBillingCycle = cleanString(request.body?.billingCycle, 20) as MembershipBillingCycle;
+    const billingCycle: MembershipBillingCycle = requestedBillingCycle === "annual" ? "annual" : "monthly";
+    const plan = paidMembershipPlans[planId];
+    if (!plan) {
+      response.status(400).json({message: "신청할 플랜을 확인해주세요."});
+      return;
+    }
+    const subscriptionRef = db.collection("membershipSubscriptions").doc(user.uid);
+    const authorization = await db.runTransaction(async (transaction) => {
+      const subscriptionSnapshot = await transaction.get(subscriptionRef);
+      const existing = subscriptionSnapshot.data();
+      const customerKey = cleanString(existing?.customerKey, 300) || `lz_${randomUUID()}`;
+      const amount = membershipBillingAmount(plan, billingCycle);
+      transaction.set(subscriptionRef, {
+        ownerUid: user.uid,
+        customerKey,
+        pendingPlanId: planId,
+        pendingPlanName: plan.name,
+        pendingAmount: amount,
+        pendingBillingCycle: billingCycle,
+        billingAuthorizationState: "authorizing",
+        authorizationCreatedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      return {customerKey, amount};
+    });
+    response.status(201).json(authorization);
+  },
+);
+
+export const confirmTossMembershipBillingAuthorization = onRequest(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 120,
+    invoker: "public",
+    secrets: [tossBillingSecretKey, tossBillingEncryptionKey],
+  },
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let user: Awaited<ReturnType<typeof requireAuthenticatedUser>>;
+    try {
+      user = await requireAuthenticatedUser(request);
+    } catch {
+      response.status(401).json({message: "로그인 정보가 만료되었습니다. 다시 로그인해주세요."});
+      return;
+    }
+    if (!canUseTossSecretForOrigin(request.get("origin") || "", tossBillingSecretKey.value())) {
+      response.status(503).json({message: "현재 환경의 자동결제 키 설정이 올바르지 않습니다."});
+      return;
+    }
+    const authKey = cleanString(request.body?.authKey, 300);
+    const customerKey = cleanString(request.body?.customerKey, 300);
+    if (!authKey || !customerKey) {
+      response.status(400).json({message: "카드 등록 정보를 확인해주세요."});
+      return;
+    }
+    const authKeyHash = createHash("sha256").update(authKey).digest("hex");
+    const subscriptionRef = db.collection("membershipSubscriptions").doc(user.uid);
+    let subscription = (await subscriptionRef.get()).data();
+    if (!subscription || subscription.customerKey !== customerKey) {
+      response.status(403).json({message: "본인의 카드 등록 요청만 완료할 수 있습니다."});
+      return;
+    }
+    if (subscription.lastBillingAuthKeyHash === authKeyHash && subscription.status === "active") {
+      const billingCycle: MembershipBillingCycle = subscription.billingCycle === "annual" ? "annual" : "monthly";
+      response.status(200).json({
+        planId: subscription.planId,
+        planName: subscription.planName,
+        billingCycle,
+        amount: subscription.amount,
+        orderNumber: subscription.lastOrderNumber,
+        periodEndsAt: serializeTimestamp(subscription.periodEndsAt),
+        approvedAt: subscription.lastApprovedAt || null,
+        subscriptionStatus: "active",
+        nextBillingAt: serializeTimestamp(subscription.nextBillingAt),
+        paymentMethodSummary: subscription.paymentMethodSummary || "등록된 카드",
+      });
+      return;
+    }
+    if (!paidMembershipPlans[subscription.pendingPlanId as PaidMembershipPlan]) {
+      response.status(403).json({message: "본인의 카드 등록 요청만 완료할 수 있습니다."});
+      return;
+    }
+
+    let billingKey = "";
+    let paymentMethodSummary = "등록된 카드";
+    if (subscription.pendingAuthKeyHash === authKeyHash && subscription.pendingBillingKey) {
+      try {
+        billingKey = decryptSecret(subscription.pendingBillingKey as EncryptedSecret, tossBillingEncryptionKey.value());
+        paymentMethodSummary = cleanString(subscription.pendingPaymentMethodSummary, 80) || paymentMethodSummary;
+      } catch {
+        response.status(500).json({message: "등록된 결제수단을 안전하게 불러오지 못했습니다."});
+        return;
+      }
+    } else {
+      let issueResponse: globalThis.Response;
+      try {
+        issueResponse = await fetch("https://api.tosspayments.com/v1/billing/authorizations/issue", {
+          method: "POST",
+          headers: {Authorization: tossBillingBasicAuthorization(), "Content-Type": "application/json"},
+          body: JSON.stringify({authKey, customerKey}),
+          signal: AbortSignal.timeout(30_000),
+        });
+      } catch {
+        response.status(502).json({message: "카드 등록 결과를 확인하지 못했습니다. 잠시 후 다시 시도해주세요."});
+        return;
+      }
+      const billing = await issueResponse.json().catch(() => ({})) as Record<string, unknown>;
+      if (!issueResponse.ok || typeof billing.billingKey !== "string") {
+        const details = tossErrorDetails(billing);
+        await subscriptionRef.set({billingAuthorizationState: "failed", lastErrorCode: details.code, updatedAt: FieldValue.serverTimestamp()}, {merge: true});
+        response.status(issueResponse.status >= 500 ? 502 : 400).json({message: details.message});
+        return;
+      }
+      billingKey = billing.billingKey;
+      paymentMethodSummary = billingPaymentSummary(billing);
+      await subscriptionRef.set({
+        pendingAuthKeyHash: authKeyHash,
+        pendingBillingKey: encryptSecret(billingKey, tossBillingEncryptionKey.value()),
+        pendingPaymentMethodSummary: paymentMethodSummary,
+        billingAuthorizationState: "card_registered",
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      subscription = (await subscriptionRef.get()).data();
+    }
+
+    const planId = subscription?.pendingPlanId as PaidMembershipPlan;
+    const plan = paidMembershipPlans[planId];
+    if (!plan) {
+      response.status(400).json({message: "신청한 플랜을 찾을 수 없습니다."});
+      return;
+    }
+    const billingCycle: MembershipBillingCycle = subscription?.pendingBillingCycle === "annual" ? "annual" : "monthly";
+    const pendingAmount = Number(subscription?.pendingAmount);
+    const amount = Number.isSafeInteger(pendingAmount) && pendingAmount > 0
+      ? pendingAmount
+      : membershipBillingAmount(plan, billingCycle);
+    const billingLabel = membershipBillingLabel(billingCycle);
+    const attemptRef = db.collection("membershipBillingAttempts").doc(`${user.uid}_initial_${authKeyHash.slice(0, 20)}`);
+    let attempt = (await attemptRef.get()).data();
+    if (!attempt) {
+      attempt = {
+        ownerUid: user.uid,
+        planId,
+        billingCycle,
+        amount,
+        orderNumber: createMembershipOrderNumber(),
+        idempotencyKey: randomUUID(),
+        authKeyHash,
+        kind: "initial",
+        status: "PROCESSING",
+        createdAt: FieldValue.serverTimestamp(),
+      };
+      await attemptRef.create(attempt);
+    }
+    const charge = await requestTossBillingCharge({
+      billingKey,
+      customerKey,
+      amount,
+      orderId: String(attempt.orderNumber),
+      orderName: `LinkZip ${plan.name} ${billingLabel} 구독`,
+      idempotencyKey: String(attempt.idempotencyKey),
+      customerEmail: user.email,
+      customerName: user.name,
+    });
+    if (!charge.ok) {
+      const details = tossErrorDetails(charge.result);
+      await Promise.all([
+        attemptRef.set({status: charge.retryable ? "PROCESSING" : "FAILED", lastErrorCode: details.code, updatedAt: FieldValue.serverTimestamp()}, {merge: true}),
+        subscriptionRef.set({billingAuthorizationState: charge.retryable ? "card_registered" : "payment_failed", lastErrorCode: details.code, updatedAt: FieldValue.serverTimestamp()}, {merge: true}),
+      ]);
+      response.status(charge.retryable ? 502 : 400).json({message: charge.retryable ? "최초 결제 결과를 확인 중입니다. 잠시 후 다시 시도해주세요." : details.message});
+      return;
+    }
+    const paymentKey = cleanString(charge.result.paymentKey, 200);
+    if (!providerPaymentMatches({
+      orderId: String(attempt.orderNumber),
+      amount,
+      paymentKey,
+      provider: charge.result,
+    })) {
+      response.status(502).json({message: "자동결제 승인 결과가 신청 내용과 일치하지 않습니다. 고객센터에 문의해주세요."});
+      return;
+    }
+    const periodStartedAt = new Date();
+    const periodEndsAt = addBillingPeriodUtc(periodStartedAt, billingCycle);
+    const approvedAt = cleanString(charge.result.approvedAt, 80) || null;
+    const orderNumber = String(attempt.orderNumber);
+    await db.runTransaction(async (transaction) => {
+      transaction.set(attemptRef, {status: "PAID", paymentKey, approvedAt, paidAt: FieldValue.serverTimestamp()}, {merge: true});
+      transaction.set(db.collection("tossPaymentOrders").doc(orderNumber), {
+        kind: "membership",
+        ownerUid: user.uid,
+        planId,
+        planName: plan.name,
+        billingCycle,
+        productName: `LinkZip ${plan.name} ${billingLabel} 구독`,
+        amount,
+        paymentProvider: "toss_billing",
+        status: "PAID",
+        paymentKey,
+        paymentMethod: paymentMethodSummary,
+        approvedAt,
+        periodStartedAt: Timestamp.fromDate(periodStartedAt),
+        periodEndsAt: Timestamp.fromDate(periodEndsAt),
+        paidAt: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      transaction.set(subscriptionRef, {
+        ownerUid: user.uid,
+        customerKey,
+        billingKey: encryptSecret(billingKey, tossBillingEncryptionKey.value()),
+        planId,
+        planName: plan.name,
+        amount,
+        billingCycle,
+        status: "active",
+        cancelAtPeriodEnd: false,
+        paymentMethodSummary,
+        periodStartedAt: Timestamp.fromDate(periodStartedAt),
+        periodEndsAt: Timestamp.fromDate(periodEndsAt),
+        nextBillingAt: Timestamp.fromDate(periodEndsAt),
+        billingAttemptAt: Timestamp.fromDate(periodEndsAt),
+        consecutiveFailures: 0,
+        lastOrderNumber: orderNumber,
+        lastApprovedAt: approvedAt,
+        lastBillingAuthKeyHash: authKeyHash,
+        pendingBillingKey: FieldValue.delete(),
+        pendingAuthKeyHash: FieldValue.delete(),
+        pendingPlanId: FieldValue.delete(),
+        pendingPlanName: FieldValue.delete(),
+        pendingAmount: FieldValue.delete(),
+        pendingBillingCycle: FieldValue.delete(),
+        billingAuthorizationState: "complete",
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      transaction.set(db.collection("users").doc(user.uid), {
+        membershipPlan: planId,
+        membershipBillingCycle: billingCycle,
+        membershipSubscriptionStatus: "active",
+        membershipPeriodStartedAt: Timestamp.fromDate(periodStartedAt),
+        membershipPeriodEndsAt: Timestamp.fromDate(periodEndsAt),
+        membershipNextBillingAt: Timestamp.fromDate(periodEndsAt),
+        membershipPaymentProvider: "toss_billing",
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+    });
+    await syncProfilePlanVisibility(user.uid, planId);
+    response.status(200).json({
+      planId,
+      planName: plan.name,
+      billingCycle,
+      amount,
+      orderNumber,
+      periodEndsAt: periodEndsAt.toISOString(),
+      approvedAt,
+      subscriptionStatus: "active",
+      nextBillingAt: periodEndsAt.toISOString(),
+      paymentMethodSummary,
+    });
+  },
+);
+
+const safeMembershipSubscriptionResponse = (data: FirebaseFirestore.DocumentData | undefined) => ({
+  status: ["trialing", "active", "cancel_at_period_end", "past_due", "canceled", "expired"].includes(data?.status) ? data?.status : "none",
+  planId: data?.planId === "standard" || data?.planId === "premium" ? data.planId : "basic",
+  planName: cleanString(data?.planName, 50),
+  amount: Number.isSafeInteger(data?.amount) ? Number(data?.amount) : 0,
+  billingCycle: data?.billingCycle === "annual" ? "annual" : data?.billingCycle === "monthly" ? "monthly" : "",
+  periodStartedAt: serializeTimestamp(data?.periodStartedAt),
+  periodEndsAt: serializeTimestamp(data?.periodEndsAt),
+  nextBillingAt: data?.cancelAtPeriodEnd === true ? null : serializeTimestamp(data?.nextBillingAt),
+  cancelAtPeriodEnd: data?.cancelAtPeriodEnd === true,
+  paymentMethodRegistered: Boolean(data?.billingKey),
+  paymentMethodSummary: cleanString(data?.paymentMethodSummary, 80),
+  lastErrorCode: cleanString(data?.lastErrorCode, 80),
+});
+
+export const getTossMembershipSubscription = onRequest(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20, invoker: "public"},
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let uid = "";
+    try {
+      uid = await requireAuthenticatedUid(request);
+    } catch {
+      response.status(401).json({message: "로그인이 필요합니다."});
+      return;
+    }
+    const snapshot = await db.collection("membershipSubscriptions").doc(uid).get();
+    response.status(200).json(safeMembershipSubscriptionResponse(snapshot.data()));
+  },
+);
+
+export const purchaseInstagramDmAddon = onRequest(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 120,
+    invoker: "public",
+    secrets: [tossBillingSecretKey, tossBillingEncryptionKey],
+  },
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let user: Awaited<ReturnType<typeof requireAuthenticatedUser>>;
+    try {
+      user = await requireAuthenticatedUser(request);
+    } catch {
+      response.status(401).json({message: "로그인 후 추가 DM을 구매해주세요."});
+      return;
+    }
+    if (!canUseTossSecretForOrigin(request.get("origin") || "", tossBillingSecretKey.value())) {
+      response.status(503).json({message: "현재 환경의 자동결제 키 설정이 올바르지 않습니다."});
+      return;
+    }
+    const requestId = cleanString(request.body?.requestId, 80);
+    if (!/^[0-9a-f-]{36}$/i.test(requestId)) {
+      response.status(400).json({message: "추가 DM 구매 요청을 다시 시작해주세요."});
+      return;
+    }
+    const subscriptionRef = db.collection("membershipSubscriptions").doc(user.uid);
+    const userRef = db.collection("users").doc(user.uid);
+    const attemptId = createHash("sha256").update(`${user.uid}:${requestId}`).digest("hex");
+    const attemptRef = db.collection("instagramDmAddonPurchases").doc(attemptId);
+    let subscription: FirebaseFirestore.DocumentData | undefined;
+    let attempt: FirebaseFirestore.DocumentData | undefined;
+    try {
+      await db.runTransaction(async (transaction) => {
+        const [subscriptionSnapshot, attemptSnapshot] = await Promise.all([
+          transaction.get(subscriptionRef),
+          transaction.get(attemptRef),
+        ]);
+        subscription = subscriptionSnapshot.data();
+        attempt = attemptSnapshot.data();
+        if (!subscriptionSnapshot.exists || !subscription?.billingKey
+          || !["active", "cancel_at_period_end"].includes(subscription?.status)) {
+          throw new Error("NO_ACTIVE_SUBSCRIPTION");
+        }
+        if (!attemptSnapshot.exists) {
+          attempt = {
+            ownerUid: user.uid,
+            requestId,
+            orderNumber: createInstagramDmAddonOrderNumber(),
+            idempotencyKey: requestId,
+            amount: INSTAGRAM_DM_ADDON_AMOUNT,
+            deliveries: INSTAGRAM_DM_ADDON_DELIVERIES,
+            status: "PROCESSING",
+            createdAt: FieldValue.serverTimestamp(),
+          };
+          transaction.create(attemptRef, attempt);
+        }
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === "NO_ACTIVE_SUBSCRIPTION") {
+        response.status(409).json({message: "유료 플랜의 등록 카드가 있어야 추가 DM을 구매할 수 있습니다."});
+        return;
+      }
+      throw error;
+    }
+    if (attempt?.status === "PAID") {
+      response.status(200).json({
+        orderNumber: attempt.orderNumber,
+        amount: INSTAGRAM_DM_ADDON_AMOUNT,
+        addedDeliveries: INSTAGRAM_DM_ADDON_DELIVERIES,
+        expiresAt: serializeTimestamp(attempt.addonExpiresAt),
+      });
+      return;
+    }
+    let billingKey = "";
+    try {
+      billingKey = decryptSecret(subscription?.billingKey as EncryptedSecret, tossBillingEncryptionKey.value());
+    } catch {
+      response.status(500).json({message: "등록된 결제수단을 안전하게 불러오지 못했습니다."});
+      return;
+    }
+    const charge = await requestTossBillingCharge({
+      billingKey,
+      customerKey: String(subscription?.customerKey || ""),
+      amount: INSTAGRAM_DM_ADDON_AMOUNT,
+      orderId: String(attempt?.orderNumber || ""),
+      orderName: "LinkZip 자동 DM 2,000건 추가",
+      idempotencyKey: requestId,
+      customerEmail: user.email,
+      customerName: user.name,
+    });
+    if (!charge.ok) {
+      const details = tossErrorDetails(charge.result);
+      await attemptRef.set({
+        status: charge.retryable ? "PROCESSING" : "FAILED",
+        lastErrorCode: details.code,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      response.status(charge.retryable ? 502 : 400).json({
+        message: charge.retryable ? "추가 DM 결제 결과를 확인 중입니다. 같은 화면에서 다시 시도해주세요." : details.message,
+      });
+      return;
+    }
+    const paymentKey = cleanString(charge.result.paymentKey, 200);
+    if (!providerPaymentMatches({
+      orderId: String(attempt?.orderNumber || ""),
+      amount: INSTAGRAM_DM_ADDON_AMOUNT,
+      paymentKey,
+      provider: charge.result,
+    })) {
+      response.status(502).json({message: "추가 DM 결제 결과가 신청 내용과 일치하지 않습니다."});
+      return;
+    }
+    let addonExpiresAt = new Date(Date.now() + INSTAGRAM_DM_ADDON_DURATION_MS);
+    await db.runTransaction(async (transaction) => {
+      const [currentAttempt, userSnapshot] = await Promise.all([
+        transaction.get(attemptRef),
+        transaction.get(userRef),
+      ]);
+      if (currentAttempt.data()?.status === "PAID") {
+        addonExpiresAt = currentAttempt.data()?.addonExpiresAt?.toDate?.() || addonExpiresAt;
+        return;
+      }
+      const userData = userSnapshot.data();
+      const currentExpiry = userData?.instagramDmAddonExpiresAt instanceof Timestamp
+        ? userData.instagramDmAddonExpiresAt.toMillis()
+        : 0;
+      const currentCredits = currentExpiry > Date.now()
+        ? Math.max(0, Math.floor(Number(userData?.instagramDmAddonCredits || 0)))
+        : 0;
+      addonExpiresAt = new Date(Math.max(Date.now(), currentExpiry) + INSTAGRAM_DM_ADDON_DURATION_MS);
+      transaction.set(userRef, {
+        instagramDmAddonCredits: currentCredits + INSTAGRAM_DM_ADDON_DELIVERIES,
+        instagramDmAddonExpiresAt: Timestamp.fromDate(addonExpiresAt),
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      transaction.set(attemptRef, {
+        status: "PAID",
+        paymentKey,
+        approvedAt: cleanString(charge.result.approvedAt, 80) || null,
+        addonExpiresAt: Timestamp.fromDate(addonExpiresAt),
+        paidAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      transaction.set(db.collection("tossPaymentOrders").doc(String(attempt?.orderNumber || "")), {
+        kind: "instagram_dm_addon",
+        ownerUid: user.uid,
+        productName: "LinkZip 자동 DM 2,000건 추가",
+        amount: INSTAGRAM_DM_ADDON_AMOUNT,
+        deliveries: INSTAGRAM_DM_ADDON_DELIVERIES,
+        paymentProvider: "toss_billing",
+        paymentKey,
+        status: "PAID",
+        addonExpiresAt: Timestamp.fromDate(addonExpiresAt),
+        paidAt: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+    });
+    response.status(200).json({
+      orderNumber: attempt?.orderNumber,
+      amount: INSTAGRAM_DM_ADDON_AMOUNT,
+      addedDeliveries: INSTAGRAM_DM_ADDON_DELIVERIES,
+      expiresAt: addonExpiresAt.toISOString(),
+    });
+  },
+);
+
+export const cancelTossMembershipSubscription = onRequest(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20, invoker: "public"},
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let uid = "";
+    try {
+      uid = await requireAuthenticatedUid(request);
+    } catch {
+      response.status(401).json({message: "로그인이 필요합니다."});
+      return;
+    }
+    const subscriptionRef = db.collection("membershipSubscriptions").doc(uid);
+    try {
+      await db.runTransaction(async (transaction) => {
+        const snapshot = await transaction.get(subscriptionRef);
+        const data = snapshot.data();
+        if (!data || !["active", "past_due", "cancel_at_period_end"].includes(data.status)) throw new Error("NO_ACTIVE_SUBSCRIPTION");
+        if (data.status === "cancel_at_period_end" || data.cancelAtPeriodEnd === true) return;
+        const leaseExpiresAt = data.billingLeaseExpiresAt instanceof Timestamp ? data.billingLeaseExpiresAt.toMillis() : 0;
+        if (leaseExpiresAt > Date.now()) throw new Error("CHARGE_IN_PROGRESS");
+        transaction.set(subscriptionRef, {
+          status: "cancel_at_period_end",
+          cancelAtPeriodEnd: true,
+          billingAttemptAt: null,
+          cancellationRequestedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+        transaction.set(db.collection("users").doc(uid), {
+          membershipSubscriptionStatus: "cancel_at_period_end",
+          membershipUpdatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      if (code === "CHARGE_IN_PROGRESS") {
+        response.status(409).json({message: "자동결제를 처리 중입니다. 잠시 후 다시 해지해주세요."});
+        return;
+      }
+      if (code === "NO_ACTIVE_SUBSCRIPTION") {
+        response.status(400).json({message: "해지할 자동결제 구독이 없습니다."});
+        return;
+      }
+      throw error;
+    }
+    const updated = await subscriptionRef.get();
+    response.status(200).json(safeMembershipSubscriptionResponse(updated.data()));
+  },
+);
 
 export const createTossMembershipOrder = onRequest(
   {
@@ -1657,64 +3033,14 @@ export const createTossMembershipOrder = onRequest(
   async (request, response) => {
     if (!setPublicPostCors(request, response)) return;
 
-    let uid = "";
     try {
-      uid = await requireAuthenticatedUid(request);
+      await requireAuthenticatedUid(request);
     } catch {
       response.status(401).json({message: "로그인 후 플랜을 결제해주세요."});
       return;
     }
 
-    const planId = cleanString(request.body?.planId, 20) as PaidMembershipPlan;
-    const billingCycle = cleanString(request.body?.billingCycle, 20) as MembershipBillingCycle;
-    const paymentProvider = request.body?.paymentProvider === "bank_transfer" ? "bank_transfer" : "toss";
-    const depositorName = cleanString(request.body?.depositorName, 50);
-    const buyerContact = cleanString(request.body?.buyerContact, 50);
-    const plan = paidMembershipPlans[planId];
-    if (!plan || (billingCycle !== "monthly" && billingCycle !== "annual")) {
-      response.status(400).json({message: "플랜 또는 결제 기간을 확인해주세요."});
-      return;
-    }
-    if (paymentProvider === "bank_transfer" && (!depositorName || !/^\d{9,15}$/.test(buyerContact.replace(/\D/g, "")))) {
-      response.status(400).json({message: "입금자명과 알림을 받을 휴대폰 번호를 확인해주세요."});
-      return;
-    }
-
-    const bankAccount = paymentProvider === "bank_transfer" ? await getPlatformBankAccount() : null;
-    if (paymentProvider === "bank_transfer" && !bankAccount) {
-      response.status(503).json({message: "사이트 정산 계좌가 아직 설정되지 않았습니다. 관리자에게 문의해주세요."});
-      return;
-    }
-
-    const amount = billingCycle === "annual" ? plan.monthlyPrice * 10 : plan.monthlyPrice;
-    const orderNumber = createMembershipOrderNumber();
-    const orderName = `LinkZip ${plan.name} ${billingCycle === "annual" ? "연간" : "월간"} 이용권`;
-    const expiresAt = bankTransferExpiresAt();
-    await db.collection("tossPaymentOrders").doc(orderNumber).create({
-      kind: "membership",
-      ownerUid: uid,
-      planId,
-      planName: plan.name,
-      billingCycle,
-      productName: orderName,
-      amount,
-      paymentProvider,
-      depositorName: paymentProvider === "bank_transfer" ? depositorName : "",
-      buyerContact: paymentProvider === "bank_transfer" ? buyerContact : "",
-      status: paymentProvider === "bank_transfer" ? "WAITING_DEPOSIT" : "READY",
-      idempotencyKey: randomUUID(),
-      createdAt: FieldValue.serverTimestamp(),
-      expiresAt,
-    });
-
-    response.status(201).json({
-      orderNumber,
-      orderName,
-      amount,
-      ...(paymentProvider === "bank_transfer" && bankAccount
-        ? bankTransferResponse(bankAccount, depositorName, expiresAt)
-        : {paymentProvider: "toss"}),
-    });
+    response.status(410).json({message: "유료 플랜은 월간·연간 모두 카드 정기결제로 신청해주세요."});
   },
 );
 
@@ -1736,6 +3062,10 @@ export const confirmTossMembershipPayment = onRequest(
       response.status(401).json({message: "로그인 정보가 만료되었습니다. 다시 로그인해주세요."});
       return;
     }
+    if (!canUseTossSecretForOrigin(request.get("origin") || "", tossSecretKey.value())) {
+      response.status(503).json({message: "현재 환경의 결제 키 설정이 올바르지 않습니다."});
+      return;
+    }
 
     const paymentKey = cleanString(request.body?.paymentKey, 200);
     const orderId = cleanString(request.body?.orderId, 64).toUpperCase();
@@ -1753,10 +3083,15 @@ export const confirmTossMembershipPayment = onRequest(
         orderData = snapshot.data();
         if (!snapshot.exists || !orderData || orderData.kind !== "membership") throw new Error("ORDER_NOT_FOUND");
         if (orderData.ownerUid !== uid) throw new Error("FORBIDDEN");
-        if (orderData.amount !== returnedAmount) throw new Error("AMOUNT_MISMATCH");
-        if (orderData.status === "PAID") return;
-        if (orderData.status !== "READY" && orderData.status !== "CONFIRMING") throw new Error("ORDER_INVALID_STATUS");
-        if (orderData.status === "READY") {
+        const callbackDecision = assertPaymentCallbackMatchesOrder({
+          localStatus: orderData.status,
+          localAmount: orderData.amount,
+          callbackAmount: returnedAmount,
+          storedPaymentKey: orderData.paymentKey,
+          pendingPaymentKey: orderData.pendingPaymentKey,
+          callbackPaymentKey: paymentKey,
+        });
+        if (callbackDecision === "start-confirmation") {
           transaction.update(orderRef, {
             status: "CONFIRMING",
             pendingPaymentKey: paymentKey,
@@ -1769,6 +3104,7 @@ export const confirmTossMembershipPayment = onRequest(
       const status = code === "FORBIDDEN" ? 403 : 400;
       const message = code === "AMOUNT_MISMATCH"
         ? "결제 금액이 주문 금액과 일치하지 않습니다."
+        : code === "PAYMENT_KEY_MISMATCH" ? "이 주문에 발급된 결제 정보와 일치하지 않습니다."
         : code === "FORBIDDEN" ? "본인의 플랜 주문만 승인할 수 있습니다."
           : code === "ORDER_INVALID_STATUS" ? "결제할 수 없는 주문 상태입니다." : "플랜 주문을 찾을 수 없습니다.";
       response.status(status).json({message});
@@ -1817,9 +3153,9 @@ export const confirmTossMembershipPayment = onRequest(
       return;
     }
 
-    const tossResult = await tossResponse.json() as Record<string, unknown>;
+    const tossResult = await tossResponse.json().catch(() => ({})) as Record<string, unknown>;
     if (!tossResponse.ok) {
-      const retryable = tossResponse.status >= 500;
+      const retryable = isTossConfirmationOutcomeUncertain(tossResponse.status, tossResult.code);
       await orderRef.update({
         ...(retryable ? {} : {status: "READY", pendingPaymentKey: FieldValue.delete()}),
         lastErrorCode: typeof tossResult.code === "string" ? tossResult.code : "UNKNOWN",
@@ -1830,7 +3166,7 @@ export const confirmTossMembershipPayment = onRequest(
       });
       return;
     }
-    if (tossResult.orderId !== orderId || tossResult.totalAmount !== orderData.amount) {
+    if (!providerPaymentMatches({orderId, amount: Number(orderData.amount), paymentKey, provider: tossResult})) {
       logger.error("Toss membership response did not match the order", paymentOperationalEvent(
         OPERATIONAL_EVENT_CODES.paymentConfirmationMismatch,
         {orderNumber: orderId, paymentKind: "membership"},
@@ -1883,11 +3219,12 @@ export const createTossSalesOrder = onRequest(
     memory: "256MiB",
     timeoutSeconds: 20,
     invoker: "public",
-    secrets: [tossSecretKey],
+    secrets: [tossSalesSecretKey],
   },
   async (request, response) => {
     if (!setPublicPostCors(request, response)) return;
 
+    const authenticatedBuyer = await optionalAuthenticatedUser(request);
     const ownerUid = cleanString(request.body?.ownerUid, 128);
     const targetUsername = cleanString(request.body?.targetUsername, 30).toLowerCase();
     const blockId = cleanString(request.body?.blockId, 128);
@@ -1895,15 +3232,13 @@ export const createTossSalesOrder = onRequest(
     const buyerName = cleanString(request.body?.buyerName, 50);
     const buyerContact = cleanString(request.body?.buyerContact, 50);
     const buyerEmail = cleanString(request.body?.buyerEmail, 100);
-    const shippingAddress = cleanString(request.body?.shippingAddress, 300);
-    const postalCode = cleanString(request.body?.postalCode, 10);
-    const orderRequest = cleanString(request.body?.orderRequest, 100);
     const quantity = Number(request.body?.quantity ?? 1);
     const paymentProvider = request.body?.paymentProvider === "bank_transfer" ? "bank_transfer" : "toss";
     const depositorName = cleanString(request.body?.depositorName, 50) || buyerName;
     const normalizedPhone = buyerContact.replace(/\D/g, "");
+    const normalizedEmail = normalizeOrderLookupEmail(buyerEmail);
 
-    if (!/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) || !/^[\p{L}\p{N}._-]{3,30}$/u.test(targetUsername) || !blockId || !productId) {
+    if (!isValidFirebaseUid(ownerUid) || !/^[\p{L}\p{N}._-]{3,30}$/u.test(targetUsername) || !blockId || !productId) {
       response.status(400).json({message: "상품 정보를 확인해주세요."});
       return;
     }
@@ -1937,7 +3272,10 @@ export const createTossSalesOrder = onRequest(
     const storefrontProducts = Array.isArray(publicStorefront?.products)
       ? publicStorefront.products as PublicSalesProduct[]
       : [];
-    const storefrontProduct = publicStorefront?.enabled !== false && blockId === `store-${productId}`
+    const storefrontProduct = publicStorefront?.enabled === true
+      && publicStorefront?.checkoutAvailability === "internal"
+      && publicStorefront?.sellerVerificationStatus === "approved"
+      && blockId === `store-${productId}`
       ? storefrontProducts.find((item) => item?.id === productId)
       : undefined;
     const isStorefrontOrder = Boolean(storefrontProduct);
@@ -1947,7 +3285,7 @@ export const createTossSalesOrder = onRequest(
         type: "sales",
         isVisible: true,
         salesConfig: {
-          salesType: "product",
+          salesType: storefrontProduct.productType === "digital_file" ? "digital_file" : "product",
           products: [storefrontProduct],
         },
       };
@@ -1957,12 +3295,12 @@ export const createTossSalesOrder = onRequest(
       return;
     }
     const salesType = block.salesConfig?.salesType === "digital_file" ? "digital_file" : "product";
-    if (salesType === "digital_file" && !buyerEmail) {
-      response.status(400).json({message: "파일을 받을 이메일을 입력해주세요."});
+    if (salesType !== "digital_file") {
+      response.status(403).json({message: "현재 LinkZip 스토어에서는 디지털 상품만 판매할 수 있습니다."});
       return;
     }
-    if (salesType === "product" && (!shippingAddress || !postalCode)) {
-      response.status(400).json({message: "배송지 주소를 입력해주세요."});
+    if (!buyerEmail) {
+      response.status(400).json({message: "파일을 받을 이메일을 입력해주세요."});
       return;
     }
 
@@ -1972,9 +3310,7 @@ export const createTossSalesOrder = onRequest(
     const product = products.find((item) => item?.id === productId);
     const rawAmount = product?.discountPrice ?? product?.price;
     const unitPrice = typeof rawAmount === "number" ? rawAmount : Number.NaN;
-    const shippingFee = salesType === "product" && typeof product?.shippingFee === "number"
-      ? Math.max(0, Math.round(product.shippingFee))
-      : 0;
+    const shippingFee = 0;
     const productAmount = Number.isSafeInteger(unitPrice) && Number.isSafeInteger(quantity)
       ? unitPrice * quantity
       : Number.NaN;
@@ -2009,13 +3345,18 @@ export const createTossSalesOrder = onRequest(
     }
 
     const privateUserSnapshot = await db.collection("users").doc(ownerUid).get();
+    const sellerVerification = sellerVerificationResponse(privateUserSnapshot.data());
+    if (sellerVerification.status !== "approved") {
+      response.status(403).json({message: "판매자 정보 심사가 승인된 스토어에서만 결제를 진행할 수 있습니다."});
+      return;
+    }
     if (paymentProvider === "toss") {
       const paymentSettings = await db.collection("platformSettings").doc("payment").get();
       const marketplaceSettlementEnabled = paymentSettings.data()?.marketplaceSellerSettlementEnabled === true;
       const canCreateTossOrder = canCreateMarketplaceTossOrder({
         origin: request.get("origin") || "",
         marketplaceSettlementEnabled,
-        tossSecretKey: tossSecretKey.value(),
+        tossSecretKey: tossSalesSecretKey.value(),
       });
       if (!canCreateTossOrder) {
         response.status(503).json({message: "운영 스토어의 토스 결제는 판매자 정산 계약 확인 후 열립니다. 로컬에서는 서로 짝이 맞는 토스 테스트 키로 결제 테스트를 진행해주세요."});
@@ -2044,14 +3385,18 @@ export const createTossSalesOrder = onRequest(
     let filePath = "";
     let fileName = "";
     if (salesType === "digital_file") {
-      const privateBlock = findPublicLink(
-        findPrivateProfileLinks(privateUserSnapshot.data(), targetUsername),
-        blockId,
-      );
-      const privateProducts = Array.isArray(privateBlock?.salesConfig?.products)
-        ? privateBlock.salesConfig.products as PublicSalesProduct[]
-        : [];
-      const privateProduct = privateProducts.find((item) => item?.id === productId);
+      const privateProduct = isStorefrontOrder
+        ? findPrivateStorefrontProduct(privateUserSnapshot.data(), targetUsername, productId)
+        : (() => {
+          const privateBlock = findPublicLink(
+            findPrivateProfileLinks(privateUserSnapshot.data(), targetUsername),
+            blockId,
+          );
+          const privateProducts = Array.isArray(privateBlock?.salesConfig?.products)
+            ? privateBlock.salesConfig.products as PublicSalesProduct[]
+            : [];
+          return privateProducts.find((item) => item?.id === productId);
+        })();
       filePath = cleanString(privateProduct?.filePath, 1024);
       fileName = cleanString(privateProduct?.fileName, 255);
       if (!filePath.startsWith(`digital-products/${ownerUid}/`)) {
@@ -2066,7 +3411,10 @@ export const createTossSalesOrder = onRequest(
     const idempotencyKey = randomUUID();
     const orderName = productName.slice(0, 100);
     const expiresAt = bankTransferExpiresAt();
-    await db.runTransaction(async (transaction) => {
+    try {
+      await db.runTransaction(async (transaction) => {
+      const inventoryOrder = {ownerUid, publicProfileId, targetUsername, blockId, productId, quantity};
+      const inventoryReserved = await adjustReservedInventory(transaction, inventoryOrder, "reserve");
       transaction.create(salesOrderRef, {
         blockId,
         targetUsername,
@@ -2084,9 +3432,11 @@ export const createTossSalesOrder = onRequest(
         buyerName,
         buyerContact,
         buyerEmail,
-        shippingAddress: salesType === "product" ? shippingAddress : "",
-        postalCode: salesType === "product" ? postalCode : "",
-        orderRequest: salesType === "product" ? orderRequest : "",
+        buyerEmailNormalized: normalizedEmail,
+        ...(authenticatedBuyer?.uid ? {buyerUid: authenticatedBuyer.uid} : {}),
+        shippingAddress: "",
+        postalCode: "",
+        orderRequest: "",
         orderNumber,
         buyerContactNormalized: normalizedPhone,
         status: "pending",
@@ -2095,13 +3445,19 @@ export const createTossSalesOrder = onRequest(
         trackingNumber: "",
         paymentProvider,
         depositorName: paymentProvider === "bank_transfer" ? depositorName : "",
+        publicProfileId,
+        inventoryReserved,
+        inventoryQuantity: inventoryReserved ? quantity : 0,
         ...(salesType === "digital_file" ? {fileName} : {}),
         createdAt: FieldValue.serverTimestamp(),
       });
       transaction.create(paymentOrderRef, {
         ownerUid,
         salesOrderId: salesOrderRef.id,
+        publicProfileId,
         targetUsername,
+        blockId,
+        productId,
         productName,
         amount,
         quantity,
@@ -2117,13 +3473,24 @@ export const createTossSalesOrder = onRequest(
         depositorName: paymentProvider === "bank_transfer" ? depositorName : "",
         buyerContact,
         buyerEmail,
+        buyerEmailNormalized: normalizedEmail,
+        ...(authenticatedBuyer?.uid ? {buyerUid: authenticatedBuyer.uid} : {}),
+        inventoryReserved,
+        inventoryQuantity: inventoryReserved ? quantity : 0,
         ...(salesType === "digital_file" ? {filePath, fileName} : {}),
         status: paymentProvider === "bank_transfer" ? "WAITING_DEPOSIT" : "READY",
         idempotencyKey,
         createdAt: FieldValue.serverTimestamp(),
         expiresAt,
       });
-    });
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === "OUT_OF_STOCK") {
+        response.status(409).json({message: "방금 재고가 소진됐어요. 수량을 줄이거나 다른 상품을 선택해주세요."});
+        return;
+      }
+      throw error;
+    }
 
     response.status(201).json({
       id: salesOrderRef.id,
@@ -2157,7 +3524,7 @@ export const createTossDonationOrder = onRequest(
     const depositorName = cleanString(request.body?.depositorName, 50) || nickname;
     const requestedAmount = request.body?.amount;
 
-    if (!/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) || !/^[\p{L}\p{N}._-]{3,30}$/u.test(targetUsername) || !blockId) {
+    if (!isValidFirebaseUid(ownerUid) || !/^[\p{L}\p{N}._-]{3,30}$/u.test(targetUsername) || !blockId) {
       response.status(400).json({message: "후원받을 프로필 정보를 확인해주세요."});
       return;
     }
@@ -2263,10 +3630,14 @@ export const confirmTossSalesPayment = onRequest(
     memory: "256MiB",
     timeoutSeconds: 30,
     invoker: "public",
-    secrets: [tossSecretKey],
+    secrets: [tossSalesSecretKey],
   },
   async (request, response) => {
     if (!setPublicPostCors(request, response)) return;
+    if (!canUseTossSecretForOrigin(request.get("origin") || "", tossSalesSecretKey.value())) {
+      response.status(503).json({message: "현재 환경의 결제 키 설정이 올바르지 않습니다."});
+      return;
+    }
 
     const paymentKey = cleanString(request.body?.paymentKey, 200);
     const orderId = cleanString(request.body?.orderId, 64).toUpperCase();
@@ -2278,17 +3649,35 @@ export const confirmTossSalesPayment = onRequest(
 
     const orderRef = db.collection("tossPaymentOrders").doc(orderId);
     let orderData: FirebaseFirestore.DocumentData | undefined;
+    let orderExpired = false;
     try {
       await db.runTransaction(async (transaction) => {
         const snapshot = await transaction.get(orderRef);
         orderData = snapshot.data();
         if (!snapshot.exists || !orderData) throw new Error("ORDER_NOT_FOUND");
-        if (orderData.status === "PAID") return;
-        if (orderData.status !== "READY" && orderData.status !== "CONFIRMING") {
-          throw new Error("ORDER_INVALID_STATUS");
+        const expiresAt = orderData.expiresAt instanceof Timestamp ? orderData.expiresAt.toMillis() : 0;
+        if (orderData.status === "READY" && expiresAt > 0 && expiresAt <= Date.now()) {
+          const restored = orderData.inventoryReserved === true && !orderData.inventoryRestoredAt
+            ? await adjustReservedInventory(transaction, orderData, "restore")
+            : false;
+          transaction.update(orderRef, {status: "EXPIRED", expiredAt: FieldValue.serverTimestamp(), ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {})});
+          if (orderData.salesOrderId && orderData.ownerUid) {
+            transaction.update(db.collection("users").doc(String(orderData.ownerUid)).collection("sales_orders").doc(String(orderData.salesOrderId)), {
+              status: "cancelled", ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+            });
+          }
+          orderExpired = true;
+          return;
         }
-        if (orderData.amount !== returnedAmount) throw new Error("AMOUNT_MISMATCH");
-        if (orderData.status === "READY") {
+        const callbackDecision = assertPaymentCallbackMatchesOrder({
+          localStatus: orderData.status,
+          localAmount: orderData.amount,
+          callbackAmount: returnedAmount,
+          storedPaymentKey: orderData.paymentKey,
+          pendingPaymentKey: orderData.pendingPaymentKey,
+          callbackPaymentKey: paymentKey,
+        });
+        if (callbackDecision === "start-confirmation") {
           transaction.update(orderRef, {
             status: "CONFIRMING",
             pendingPaymentKey: paymentKey,
@@ -2300,8 +3689,14 @@ export const confirmTossSalesPayment = onRequest(
       const code = error instanceof Error ? error.message : "";
       const message = code === "AMOUNT_MISMATCH"
         ? "결제 금액이 주문 금액과 일치하지 않습니다."
+        : code === "PAYMENT_KEY_MISMATCH" ? "이 주문에 발급된 결제 정보와 일치하지 않습니다."
         : code === "ORDER_INVALID_STATUS" ? "결제할 수 없는 주문 상태입니다." : "주문을 찾을 수 없습니다.";
       response.status(400).json({message});
+      return;
+    }
+
+    if (orderExpired) {
+      response.status(400).json({message: "결제 가능 시간이 지나 주문이 취소됐습니다. 상품을 다시 주문해주세요."});
       return;
     }
 
@@ -2325,7 +3720,7 @@ export const confirmTossSalesPayment = onRequest(
       return;
     }
 
-    const authorization = Buffer.from(`${tossSecretKey.value()}:`, "utf8").toString("base64");
+    const authorization = Buffer.from(`${tossSalesSecretKey.value()}:`, "utf8").toString("base64");
     let tossResponse: globalThis.Response;
     try {
       tossResponse = await fetch("https://api.tosspayments.com/v1/payments/confirm", {
@@ -2349,9 +3744,9 @@ export const confirmTossSalesPayment = onRequest(
       return;
     }
 
-    const tossResult = await tossResponse.json() as Record<string, unknown>;
+    const tossResult = await tossResponse.json().catch(() => ({})) as Record<string, unknown>;
     if (!tossResponse.ok) {
-      const retryable = tossResponse.status >= 500;
+      const retryable = isTossConfirmationOutcomeUncertain(tossResponse.status, tossResult.code);
       await orderRef.update({
         ...(retryable ? {} : {status: "READY", pendingPaymentKey: FieldValue.delete()}),
         lastErrorCode: typeof tossResult.code === "string" ? tossResult.code : "UNKNOWN",
@@ -2363,7 +3758,7 @@ export const confirmTossSalesPayment = onRequest(
       return;
     }
 
-    if (tossResult.orderId !== orderId || tossResult.totalAmount !== orderData.amount) {
+    if (!providerPaymentMatches({orderId, amount: Number(orderData.amount), paymentKey, provider: tossResult})) {
       logger.error("Toss payment response did not match the stored order", paymentOperationalEvent(
         OPERATIONAL_EVENT_CODES.paymentConfirmationMismatch,
         {orderNumber: orderId, paymentKind: orderData.kind || "sales"},
@@ -2471,7 +3866,7 @@ export const refundTossPayment = onRequest(
     memory: "256MiB",
     timeoutSeconds: 30,
     invoker: "public",
-    secrets: [tossSecretKey],
+    secrets: [tossSecretKey, tossSalesSecretKey, tossBillingSecretKey],
   },
   async (request, response) => {
     if (!setPublicPostCors(request, response)) return;
@@ -2496,20 +3891,35 @@ export const refundTossPayment = onRequest(
     const orderRef = db.collection("tossPaymentOrders").doc(orderNumber);
     const requestId = randomUUID();
     let paymentKey = "";
+    let refundSecret = "";
     let previousStatus = "";
     let refundPlan: ReturnType<typeof planPaymentRefund> | null = null;
+    let membershipRefundState: {uid: string; previousStatus: string; previousBillingAttemptAt: unknown} | null = null;
     try {
       await db.runTransaction(async (transaction) => {
         const snapshot = await transaction.get(orderRef);
         const data = snapshot.data();
         if (!snapshot.exists || !data) throw new Error("ORDER_NOT_FOUND");
+        const ledgerRef = db.collection("platformFeeLedger").doc(orderNumber);
+        const ledgerSnapshot = await transaction.get(ledgerRef);
+        if (["requesting", "requested", "in_progress", "completed"].includes(ledgerSnapshot.data()?.payoutStatus)) {
+          throw new Error("PAYOUT_ALREADY_STARTED");
+        }
         const canManage = data.kind === "membership"
           ? isSiteAdmin(caller as unknown as Record<string, unknown>)
           : data.ownerUid === caller.uid;
         if (!canManage) throw new Error("FORBIDDEN");
-        if (data.paymentProvider !== "toss" || typeof data.paymentKey !== "string" || !data.paymentKey) {
+        if (!["toss", "toss_billing"].includes(data.paymentProvider) || typeof data.paymentKey !== "string" || !data.paymentKey) {
           throw new Error("NOT_TOSS_PAYMENT");
         }
+        const paymentSecretRole = tossSecretRoleForPayment(data);
+        const paymentSecret = paymentSecretRole === "sales"
+          ? tossSalesSecretKey.value()
+          : paymentSecretRole === "billing" ? tossBillingSecretKey.value() : tossSecretKey.value();
+        if (!canUseTossSecretForOrigin(request.get("origin") || "", paymentSecret)) {
+          throw new Error("PAYMENT_ENVIRONMENT_MISMATCH");
+        }
+        refundSecret = paymentSecret;
         if (data.status !== "PAID" && data.status !== "PARTIALLY_REFUNDED") {
           throw new Error(data.status === "REFUNDING" ? "REFUND_IN_PROGRESS" : "INVALID_STATUS");
         }
@@ -2518,6 +3928,34 @@ export const refundTossPayment = onRequest(
           refundedAmount: data.refundedAmount,
           requestedAmount,
         });
+        if (data.kind === "membership") {
+          if (!refundPlan.isFullRefund) throw new Error("MEMBERSHIP_PARTIAL_REFUND_UNSUPPORTED");
+          const membershipUid = cleanString(data.ownerUid, 128);
+          const subscriptionRef = db.collection("membershipSubscriptions").doc(membershipUid);
+          const subscription = await transaction.get(subscriptionRef);
+          const subscriptionData = subscription.data();
+          if (data.paymentProvider === "toss_billing"
+            && (!subscription.exists || subscriptionData?.lastOrderNumber !== orderNumber)) {
+            throw new Error("MEMBERSHIP_ORDER_NOT_CURRENT");
+          }
+          const leaseExpiresAt = subscriptionData?.billingLeaseExpiresAt instanceof Timestamp
+            ? subscriptionData.billingLeaseExpiresAt.toMillis() : 0;
+          if (leaseExpiresAt > Date.now()) throw new Error("MEMBERSHIP_CHARGE_IN_PROGRESS");
+          membershipRefundState = {
+            uid: membershipUid,
+            previousStatus: cleanString(subscriptionData?.status, 30) || "active",
+            previousBillingAttemptAt: subscriptionData?.billingAttemptAt || null,
+          };
+          if (subscription.exists) {
+            transaction.set(subscriptionRef, {
+              status: "refund_pending",
+              billingAttemptAt: null,
+              billingLeaseId: `refund-${requestId}`,
+              billingLeaseExpiresAt: Timestamp.fromMillis(Date.now() + 15 * 60 * 1000),
+              updatedAt: FieldValue.serverTimestamp(),
+            }, {merge: true});
+          }
+        }
         paymentKey = data.paymentKey;
         previousStatus = data.status;
         transaction.update(orderRef, {
@@ -2538,14 +3976,19 @@ export const refundTossPayment = onRequest(
         ORDER_NOT_FOUND: "결제 주문을 찾을 수 없습니다.",
         FORBIDDEN: "이 결제를 환불할 권한이 없습니다.",
         NOT_TOSS_PAYMENT: "토스 결제 주문만 이 기능으로 환불할 수 있습니다.",
+        PAYMENT_ENVIRONMENT_MISMATCH: "현재 환경의 결제 키 설정이 올바르지 않습니다.",
         REFUND_IN_PROGRESS: "이미 환불 처리가 진행 중입니다.",
+        PAYOUT_ALREADY_STARTED: "정산이 시작된 주문은 자동 환불할 수 없습니다. 정산 회수 여부를 확인한 뒤 수동 처리해주세요.",
         INVALID_STATUS: "환불할 수 없는 결제 상태입니다.",
         INVALID_PAID_AMOUNT: "결제 금액 정보가 올바르지 않습니다.",
         INVALID_REFUNDED_AMOUNT: "기존 환불 금액 정보가 올바르지 않습니다.",
         INVALID_REFUND_AMOUNT: "환불 금액은 1원 이상의 정수여야 합니다.",
         REFUND_EXCEEDS_REMAINING: "남은 결제 금액보다 많이 환불할 수 없습니다.",
+        MEMBERSHIP_PARTIAL_REFUND_UNSUPPORTED: "멤버십 부분 환불은 자동 처리할 수 없습니다. 환불 정책 확인 후 수동 처리해주세요.",
+        MEMBERSHIP_ORDER_NOT_CURRENT: "현재 이용 중인 멤버십의 최근 결제만 자동 환불할 수 있습니다.",
+        MEMBERSHIP_CHARGE_IN_PROGRESS: "자동결제를 처리 중입니다. 결제 결과를 확인한 뒤 환불해주세요.",
       };
-      response.status(code === "FORBIDDEN" ? 403 : code === "REFUND_IN_PROGRESS" ? 409 : 400)
+      response.status(code === "FORBIDDEN" ? 403 : ["REFUND_IN_PROGRESS", "PAYOUT_ALREADY_STARTED", "MEMBERSHIP_CHARGE_IN_PROGRESS"].includes(code) ? 409 : 400)
         .json({message: messages[code] || "환불 요청을 확인하지 못했습니다."});
       return;
     }
@@ -2555,7 +3998,11 @@ export const refundTossPayment = onRequest(
       return;
     }
     const resolvedRefundPlan = refundPlan as ReturnType<typeof planPaymentRefund>;
-    const authorization = Buffer.from(`${tossSecretKey.value()}:`, "utf8").toString("base64");
+    if (!refundSecret) {
+      response.status(500).json({message: "환불 결제 환경을 확인하지 못했습니다."});
+      return;
+    }
+    const authorization = Buffer.from(`${refundSecret}:`, "utf8").toString("base64");
     let tossResponse: globalThis.Response;
     let tossResult: Record<string, unknown> = {};
     try {
@@ -2589,11 +4036,22 @@ export const refundTossPayment = onRequest(
     if (!tossResponse.ok) {
       const errorCode = cleanString(tossResult.code, 100) || "UNKNOWN";
       const retryable = tossResponse.status >= 500;
-      await orderRef.update({
+      const updates: Promise<unknown>[] = [orderRef.update({
         ...(retryable ? {} : {status: previousStatus, refundRequest: FieldValue.delete()}),
         lastRefundErrorCode: errorCode,
         lastRefundErrorAt: FieldValue.serverTimestamp(),
-      });
+      })];
+      if (!retryable && membershipRefundState) {
+        const state = membershipRefundState as {uid: string; previousStatus: string; previousBillingAttemptAt: unknown};
+        updates.push(db.collection("membershipSubscriptions").doc(state.uid).set({
+          status: state.previousStatus,
+          billingAttemptAt: state.previousBillingAttemptAt,
+          billingLeaseId: FieldValue.delete(),
+          billingLeaseExpiresAt: FieldValue.delete(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true}));
+      }
+      await Promise.all(updates);
       await recordPaymentIncident("refund-api-error", orderNumber, {requestId, errorCode, httpStatus: tossResponse.status});
       logger.error("Toss refund provider error", paymentOperationalEvent(
         OPERATIONAL_EVENT_CODES.paymentRefundProviderError,
@@ -2605,13 +4063,28 @@ export const refundTossPayment = onRequest(
       return;
     }
 
-    const ownerUid = cleanString(tossResult.orderId, 64) === orderNumber
-      ? cleanString((await orderRef.get()).data()?.ownerUid, 128)
-      : "";
-    if (!ownerUid) {
+    const refreshedOrder = (await orderRef.get()).data();
+    const refundDecision = decidePaymentReconciliation({
+      orderId: orderNumber,
+      localStatus: "REFUNDING",
+      localAmount: resolvedRefundPlan.remainingBeforeRefund + resolvedRefundPlan.previouslyRefundedAmount,
+      localRefundedAmount: resolvedRefundPlan.previouslyRefundedAmount,
+      requestedRefundAmount: resolvedRefundPlan.refundAmount,
+      providerOrderId: tossResult.orderId,
+      providerTotalAmount: tossResult.totalAmount,
+      providerStatus: tossResult.status,
+      providerCancels: tossResult.cancels,
+      localPaymentKey: paymentKey,
+      providerPaymentKey: tossResult.paymentKey,
+    });
+    const ownerUid = cleanString(refreshedOrder?.ownerUid, 128);
+    if (refundDecision.action !== "finalize-refund"
+      || refundDecision.refundedAmount !== resolvedRefundPlan.totalRefundedAmount
+      || !ownerUid) {
       await recordPaymentIncident("refund-response-mismatch", orderNumber, {
         requestId,
         providerOrderId: cleanString(tossResult.orderId, 64),
+        reconciliationReason: refundDecision.action === "manual-review" ? refundDecision.reason : "unexpected-refund-total",
       });
       logger.error("Toss refund response did not match stored order", paymentOperationalEvent(
         OPERATIONAL_EVENT_CODES.paymentRefundMismatch,
@@ -2625,6 +4098,17 @@ export const refundTossPayment = onRequest(
       const current = await transaction.get(orderRef);
       const data = current.data();
       if (data?.refundRequest?.id !== requestId) throw new Error("REFUND_REQUEST_CHANGED");
+      const membershipSubscriptionRef = data?.kind === "membership"
+        ? db.collection("membershipSubscriptions").doc(String(data.ownerUid)) : null;
+      const membershipSubscription = membershipSubscriptionRef
+        ? await transaction.get(membershipSubscriptionRef) : null;
+      if (membershipSubscription?.exists
+        && membershipSubscription.data()?.billingLeaseId !== `refund-${requestId}`) {
+        throw new Error("MEMBERSHIP_REFUND_LOCK_CHANGED");
+      }
+      const inventoryRestored = resolvedRefundPlan.isFullRefund && data?.kind === "sales" && data.inventoryReserved === true && !data.inventoryRestoredAt
+        ? await adjustReservedInventory(transaction, data, "restore")
+        : false;
       transaction.update(orderRef, {
         status: resolvedRefundPlan.nextStatus,
         refundedAmount: resolvedRefundPlan.totalRefundedAmount,
@@ -2633,6 +4117,7 @@ export const refundTossPayment = onRequest(
         refundedAt: FieldValue.serverTimestamp(),
         refundRequest: FieldValue.delete(),
         lastRefundErrorCode: FieldValue.delete(),
+        ...(inventoryRestored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
       });
       if (data?.salesOrderId) {
         transaction.update(
@@ -2641,6 +4126,7 @@ export const refundTossPayment = onRequest(
             refundedAmount: resolvedRefundPlan.totalRefundedAmount,
             refundStatus: resolvedRefundPlan.isFullRefund ? "refunded" : "partially_refunded",
             ...(resolvedRefundPlan.isFullRefund ? {status: "cancelled"} : {}),
+            ...(inventoryRestored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
           },
         );
       }
@@ -2655,12 +4141,42 @@ export const refundTossPayment = onRequest(
           transaction.delete(db.collection("users").doc(ownerUid).collection("publicDonations").doc(donationId));
         }
       }
-      transaction.set(db.collection("platformFeeLedger").doc(orderNumber), {
-        refundedAmount: resolvedRefundPlan.totalRefundedAmount,
-        collectionStatus: resolvedRefundPlan.isFullRefund ? "refunded" : "partially_refunded",
-        updatedAt: FieldValue.serverTimestamp(),
-      }, {merge: true});
+      if (data?.kind !== "membership") {
+        transaction.set(db.collection("platformFeeLedger").doc(orderNumber), {
+          refundedAmount: resolvedRefundPlan.totalRefundedAmount,
+          collectionStatus: resolvedRefundPlan.isFullRefund ? "refunded" : "partially_refunded",
+          payoutStatus: resolvedRefundPlan.isFullRefund ? "refunded" : "review_required",
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      }
+      if (data?.kind === "membership" && resolvedRefundPlan.isFullRefund) {
+        if (membershipSubscriptionRef && membershipSubscription?.exists) {
+          transaction.set(membershipSubscriptionRef, {
+            status: "cancel_at_period_end",
+            cancelAtPeriodEnd: true,
+            periodEndsAt: Timestamp.now(),
+            nextBillingAt: null,
+            billingAttemptAt: null,
+            billingKeyDeletionPending: true,
+            billingLeaseId: FieldValue.delete(),
+            billingLeaseExpiresAt: FieldValue.delete(),
+            updatedAt: FieldValue.serverTimestamp(),
+          }, {merge: true});
+        }
+        transaction.set(db.collection("users").doc(ownerUid), {
+          membershipPreviousPlan: data.planId,
+          membershipPlan: "basic",
+          membershipSubscriptionStatus: "cancel_at_period_end",
+          membershipNextBillingAt: null,
+          membershipExpiredAt: FieldValue.serverTimestamp(),
+          membershipUpdatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      }
     });
+
+    if (membershipRefundState && resolvedRefundPlan.isFullRefund) {
+      await syncProfilePlanVisibility((membershipRefundState as {uid: string}).uid, "basic");
+    }
 
     response.status(200).json({
       orderNumber,
@@ -2724,7 +4240,25 @@ export const reportBankTransferDeposit = onRequest(
     }
     const expiresAt = orderData.expiresAt instanceof Timestamp ? orderData.expiresAt.toMillis() : 0;
     if (expiresAt > 0 && expiresAt <= Date.now()) {
-      await orderRef.update({status: "EXPIRED", expiredAt: FieldValue.serverTimestamp()});
+      await db.runTransaction(async (transaction) => {
+        const current = await transaction.get(orderRef);
+        const data = current.data();
+        if (!data || !manageableBankTransferStatuses.has(data.status)) return;
+        const restored = data.inventoryReserved === true && !data.inventoryRestoredAt
+          ? await adjustReservedInventory(transaction, data, "restore")
+          : false;
+        transaction.update(orderRef, {
+          status: "EXPIRED",
+          expiredAt: FieldValue.serverTimestamp(),
+          ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+        });
+        if (data.salesOrderId && data.ownerUid) {
+          transaction.update(db.collection("users").doc(String(data.ownerUid)).collection("sales_orders").doc(String(data.salesOrderId)), {
+            status: "cancelled",
+            ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+          });
+        }
+      });
       response.status(400).json({message: "입금 기한이 지난 주문입니다."});
       return;
     }
@@ -2786,14 +4320,22 @@ export const manageBankTransferOrder = onRequest(
       try {
         await db.runTransaction(async (transaction) => {
           const current = await transaction.get(orderRef);
-          if (current.data()?.status !== "CANCELLED") throw new Error("ORDER_ALREADY_PROCESSED");
+          const currentData = current.data();
+          if (currentData?.status !== "CANCELLED") throw new Error("ORDER_ALREADY_PROCESSED");
+          const inventoryReserved = currentData.inventoryReserved === true && currentData.inventoryRestoredAt
+            ? await adjustReservedInventory(transaction, currentData, "reserve")
+            : currentData.inventoryReserved === true;
           transaction.update(orderRef, {
             status: "WAITING_DEPOSIT",
             expiresAt: bankTransferExpiresAt(),
             cancelledAt: FieldValue.delete(),
             depositReportedAt: FieldValue.delete(),
+            ...(inventoryReserved ? {inventoryRestoredAt: FieldValue.delete()} : {}),
           });
-          if (salesOrderRef) transaction.update(salesOrderRef, {status: "pending"});
+          if (salesOrderRef) transaction.update(salesOrderRef, {
+            status: "pending",
+            ...(inventoryReserved ? {inventoryRestoredAt: FieldValue.delete()} : {}),
+          });
         });
       } catch (error) {
         if (error instanceof Error && error.message === "ORDER_ALREADY_PROCESSED") {
@@ -2813,24 +4355,50 @@ export const manageBankTransferOrder = onRequest(
       response.status(400).json({message: "처리할 수 없는 주문 상태입니다."});
       return;
     }
-    const expiresAt = orderData.expiresAt instanceof Timestamp ? orderData.expiresAt.toMillis() : 0;
-    if (action === "confirm" && expiresAt > 0 && expiresAt <= Date.now()) {
-      await orderRef.update({status: "EXPIRED", expiredAt: FieldValue.serverTimestamp()});
-      response.status(400).json({message: "입금 기한이 지난 주문입니다."});
-      return;
-    }
-
     const ownerUid = cleanString(orderData.ownerUid, 128);
     const salesOrderRef = orderData.salesOrderId
       ? db.collection("users").doc(ownerUid).collection("sales_orders").doc(String(orderData.salesOrderId))
       : null;
+    const expiresAt = orderData.expiresAt instanceof Timestamp ? orderData.expiresAt.toMillis() : 0;
+    if (action === "confirm" && expiresAt > 0 && expiresAt <= Date.now()) {
+      await db.runTransaction(async (transaction) => {
+        const current = await transaction.get(orderRef);
+        const currentData = current.data();
+        if (!currentData || !manageableBankTransferStatuses.has(currentData.status)) return;
+        const restored = currentData.inventoryReserved === true && !currentData.inventoryRestoredAt
+          ? await adjustReservedInventory(transaction, currentData, "restore")
+          : false;
+        transaction.update(orderRef, {
+          status: "EXPIRED",
+          expiredAt: FieldValue.serverTimestamp(),
+          ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+        });
+        if (salesOrderRef) transaction.update(salesOrderRef, {
+          status: "cancelled",
+          ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+        });
+      });
+      response.status(400).json({message: "입금 기한이 지난 주문입니다."});
+      return;
+    }
     if (action === "cancel") {
       try {
         await db.runTransaction(async (transaction) => {
           const current = await transaction.get(orderRef);
-          if (!manageableBankTransferStatuses.has(current.data()?.status)) throw new Error("ORDER_ALREADY_PROCESSED");
-          transaction.update(orderRef, {status: "CANCELLED", cancelledAt: FieldValue.serverTimestamp()});
-          if (salesOrderRef) transaction.update(salesOrderRef, {status: "cancelled"});
+          const currentData = current.data();
+          if (!manageableBankTransferStatuses.has(currentData?.status)) throw new Error("ORDER_ALREADY_PROCESSED");
+          const restored = currentData?.inventoryReserved === true && !currentData.inventoryRestoredAt
+            ? await adjustReservedInventory(transaction, currentData, "restore")
+            : false;
+          transaction.update(orderRef, {
+            status: "CANCELLED",
+            cancelledAt: FieldValue.serverTimestamp(),
+            ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+          });
+          if (salesOrderRef) transaction.update(salesOrderRef, {
+            status: "cancelled",
+            ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+          });
         });
       } catch (error) {
         if (error instanceof Error && error.message === "ORDER_ALREADY_PROCESSED") {
@@ -2938,12 +4506,15 @@ export const listBankTransferOrders = onRequest(
       return;
     }
     const includeMemberships = request.body?.includeMemberships === true && isSiteAdmin(caller as unknown as Record<string, unknown>);
-    const snapshot = includeMemberships
-      ? await db.collection("tossPaymentOrders").where("kind", "==", "membership").limit(300).get()
-      : await db.collection("tossPaymentOrders").where("ownerUid", "==", caller.uid).limit(300).get();
+    const targetUsername = cleanString(request.body?.targetUsername, 30).toLowerCase();
+    let ordersQuery = includeMemberships
+      ? db.collection("tossPaymentOrders").where("kind", "==", "membership")
+      : db.collection("tossPaymentOrders").where("ownerUid", "==", caller.uid);
+    if (!includeMemberships && targetUsername) ordersQuery = ordersQuery.where("targetUsername", "==", targetUsername);
+    const snapshot = await ordersQuery.limit(300).get();
     const orders = snapshot.docs
       .map((document): Record<string, unknown> => ({id: document.id, ...document.data()}))
-      .filter((order) => order.paymentProvider === "bank_transfer")
+      .filter((order) => order.paymentProvider === "bank_transfer" && (!targetUsername || order.targetUsername === targetUsername))
       .map((order) => ({
         orderNumber: cleanString(order.id, 128),
         kind: cleanString(order.kind, 30) || "sales",
@@ -2956,6 +4527,7 @@ export const listBankTransferOrders = onRequest(
         message: cleanString(order.message, 300),
         planName: cleanString(order.planName, 50),
         ownerUid: cleanString(order.ownerUid, 128),
+        targetUsername: cleanString(order.targetUsername, 30),
         expiresAt: order.expiresAt instanceof Timestamp ? order.expiresAt.toDate().toISOString() : null,
         createdAt: order.createdAt instanceof Timestamp ? order.createdAt.toDate().toISOString() : null,
       }))
@@ -2964,8 +4536,8 @@ export const listBankTransferOrders = onRequest(
   },
 );
 
-const fetchTossPaymentByOrderId = async (orderNumber: string) => {
-  const authorization = Buffer.from(`${tossSecretKey.value()}:`, "utf8").toString("base64");
+const fetchTossPaymentByOrderId = async (orderNumber: string, secretKey: string) => {
+  const authorization = Buffer.from(`${secretKey}:`, "utf8").toString("base64");
   const response = await fetch(`https://api.tosspayments.com/v1/payments/orders/${encodeURIComponent(orderNumber)}`, {
     method: "GET",
     headers: {Authorization: `Basic ${authorization}`},
@@ -2994,6 +4566,115 @@ const resolvePaymentMonitoringRecords = async (orderNumber: string, operation: "
   await batch.commit();
 };
 
+const recoverInitialMembershipBillingAttempt = async (
+  document: FirebaseFirestore.QueryDocumentSnapshot,
+  provider: Record<string, unknown>,
+) => {
+  const attempt = document.data();
+  const uid = cleanString(attempt.ownerUid, 128);
+  const orderNumber = cleanString(attempt.orderNumber, 64).toUpperCase();
+  const planId = attempt.planId as PaidMembershipPlan;
+  const plan = paidMembershipPlans[planId];
+  const billingCycle: MembershipBillingCycle = attempt.billingCycle === "annual" ? "annual" : "monthly";
+  const amount = Number(attempt.amount);
+  const paymentKey = cleanString(provider.paymentKey, 200);
+  if (!uid || !plan || !/^MB-\d{8}-[A-F0-9]{10}$/.test(orderNumber)
+    || !Number.isSafeInteger(amount) || amount < 1
+    || !providerPaymentMatches({orderId: orderNumber, amount, paymentKey, provider})) {
+    throw new Error("INITIAL_BILLING_PROVIDER_MISMATCH");
+  }
+  const approvedAt = cleanString(provider.approvedAt, 80) || null;
+  const periodStartedAt = approvedAt && !Number.isNaN(Date.parse(approvedAt)) ? new Date(approvedAt) : new Date();
+  const periodEndsAt = addBillingPeriodUtc(periodStartedAt, billingCycle);
+  const subscriptionRef = db.collection("membershipSubscriptions").doc(uid);
+  const orderRef = db.collection("tossPaymentOrders").doc(orderNumber);
+  const recovered = await db.runTransaction(async (transaction) => {
+    const [currentAttempt, subscription, existingOrder] = await Promise.all([
+      transaction.get(document.ref),
+      transaction.get(subscriptionRef),
+      transaction.get(orderRef),
+    ]);
+    const currentAttemptData = currentAttempt.data();
+    const subscriptionData = subscription.data();
+    if (currentAttemptData?.status === "PAID") return false;
+    if (!currentAttempt.exists || currentAttemptData?.status !== "PROCESSING") throw new Error("INITIAL_BILLING_STATE_CHANGED");
+    if (!subscription.exists || !subscriptionData
+      || subscriptionData.pendingPlanId !== planId
+      || subscriptionData.pendingBillingCycle !== billingCycle
+      || Number(subscriptionData.pendingAmount) !== amount
+      || !subscriptionData.pendingBillingKey
+      || typeof subscriptionData.customerKey !== "string") {
+      throw new Error("INITIAL_BILLING_SUBSCRIPTION_MISMATCH");
+    }
+    if (existingOrder.exists && existingOrder.data()?.paymentKey !== paymentKey) {
+      throw new Error("INITIAL_BILLING_ORDER_CONFLICT");
+    }
+    const paymentMethodSummary = cleanString(subscriptionData.pendingPaymentMethodSummary, 80) || "등록된 카드";
+    transaction.set(document.ref, {status: "PAID", paymentKey, approvedAt, paidAt: FieldValue.serverTimestamp()}, {merge: true});
+    transaction.set(orderRef, {
+      kind: "membership",
+      ownerUid: uid,
+      planId,
+      planName: plan.name,
+      billingCycle,
+      productName: `LinkZip ${plan.name} ${membershipBillingLabel(billingCycle)} 구독`,
+      amount,
+      paymentProvider: "toss_billing",
+      status: "PAID",
+      paymentKey,
+      paymentMethod: paymentMethodSummary,
+      approvedAt,
+      periodStartedAt: Timestamp.fromDate(periodStartedAt),
+      periodEndsAt: Timestamp.fromDate(periodEndsAt),
+      paidAt: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+      reconciledAt: FieldValue.serverTimestamp(),
+      reconciliationSource: "toss-order-lookup",
+    }, {merge: true});
+    transaction.set(subscriptionRef, {
+      ownerUid: uid,
+      customerKey: subscriptionData.customerKey,
+      billingKey: subscriptionData.pendingBillingKey,
+      planId,
+      planName: plan.name,
+      amount,
+      billingCycle,
+      status: "active",
+      cancelAtPeriodEnd: false,
+      paymentMethodSummary,
+      periodStartedAt: Timestamp.fromDate(periodStartedAt),
+      periodEndsAt: Timestamp.fromDate(periodEndsAt),
+      nextBillingAt: Timestamp.fromDate(periodEndsAt),
+      billingAttemptAt: Timestamp.fromDate(periodEndsAt),
+      consecutiveFailures: 0,
+      lastOrderNumber: orderNumber,
+      lastApprovedAt: approvedAt,
+      ...(typeof currentAttemptData.authKeyHash === "string" ? {lastBillingAuthKeyHash: currentAttemptData.authKeyHash} : {}),
+      pendingBillingKey: FieldValue.delete(),
+      pendingAuthKeyHash: FieldValue.delete(),
+      pendingPlanId: FieldValue.delete(),
+      pendingPlanName: FieldValue.delete(),
+      pendingAmount: FieldValue.delete(),
+      pendingBillingCycle: FieldValue.delete(),
+      billingAuthorizationState: "complete",
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+    transaction.set(db.collection("users").doc(uid), {
+      membershipPlan: planId,
+      membershipBillingCycle: billingCycle,
+      membershipSubscriptionStatus: "active",
+      membershipPeriodStartedAt: Timestamp.fromDate(periodStartedAt),
+      membershipPeriodEndsAt: Timestamp.fromDate(periodEndsAt),
+      membershipNextBillingAt: Timestamp.fromDate(periodEndsAt),
+      membershipPaymentProvider: "toss_billing",
+      membershipUpdatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+    return true;
+  });
+  if (recovered) await syncProfilePlanVisibility(uid, planId);
+  return {uid, orderNumber, recovered};
+};
+
 const finalizeReconciledPayment = async (
   document: FirebaseFirestore.QueryDocumentSnapshot,
   provider: Record<string, unknown>,
@@ -3015,6 +4696,8 @@ const finalizeReconciledPayment = async (
       providerTotalAmount: provider.totalAmount,
       providerStatus: provider.status,
       providerCancels: provider.cancels,
+      localPaymentKey: data.pendingPaymentKey,
+      providerPaymentKey: provider.paymentKey,
     });
     if (decision.action !== "finalize-payment") throw new Error("RECONCILIATION_DECISION_CHANGED");
 
@@ -3101,10 +4784,14 @@ const finalizeReconciledRefund = async (
   provider: Record<string, unknown>,
 ) => {
   const orderNumber = document.id;
-  await db.runTransaction(async (transaction) => {
+  const membershipUid = await db.runTransaction(async (transaction): Promise<string | null> => {
     const current = await transaction.get(document.ref);
     const data = current.data();
     if (!current.exists || !data || data.status !== "REFUNDING") throw new Error("RECONCILIATION_STATE_CHANGED");
+    const membershipSubscriptionRef = data.kind === "membership"
+      ? db.collection("membershipSubscriptions").doc(String(data.ownerUid)) : null;
+    const membershipSubscription = membershipSubscriptionRef
+      ? await transaction.get(membershipSubscriptionRef) : null;
     const decision = decidePaymentReconciliation({
       orderId: orderNumber,
       localStatus: data.status,
@@ -3115,6 +4802,8 @@ const finalizeReconciledRefund = async (
       providerTotalAmount: provider.totalAmount,
       providerStatus: provider.status,
       providerCancels: provider.cancels,
+      localPaymentKey: data.paymentKey,
+      providerPaymentKey: provider.paymentKey,
     });
     if (decision.action !== "finalize-refund") throw new Error("RECONCILIATION_DECISION_CHANGED");
     const fullyRefunded = decision.nextStatus === "REFUNDED";
@@ -3144,12 +4833,41 @@ const finalizeReconciledRefund = async (
       }, {merge: true});
       if (fullyRefunded) transaction.delete(db.collection("users").doc(ownerUid).collection("publicDonations").doc(donationId));
     }
-    transaction.set(db.collection("platformFeeLedger").doc(orderNumber), {
-      refundedAmount: decision.refundedAmount,
-      collectionStatus: fullyRefunded ? "refunded" : "partially_refunded",
-      updatedAt: FieldValue.serverTimestamp(),
-    }, {merge: true});
+    if (data.kind !== "membership") {
+      transaction.set(db.collection("platformFeeLedger").doc(orderNumber), {
+        refundedAmount: decision.refundedAmount,
+        collectionStatus: fullyRefunded ? "refunded" : "partially_refunded",
+        payoutStatus: fullyRefunded ? "refunded" : "review_required",
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+    }
+    if (data.kind === "membership" && fullyRefunded) {
+      if (membershipSubscriptionRef && membershipSubscription?.exists) {
+        transaction.set(membershipSubscriptionRef, {
+          status: "cancel_at_period_end",
+          cancelAtPeriodEnd: true,
+          periodEndsAt: Timestamp.now(),
+          nextBillingAt: null,
+          billingAttemptAt: null,
+          billingKeyDeletionPending: true,
+          billingLeaseId: FieldValue.delete(),
+          billingLeaseExpiresAt: FieldValue.delete(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      }
+      transaction.set(db.collection("users").doc(ownerUid), {
+        membershipPreviousPlan: data.planId,
+        membershipPlan: "basic",
+        membershipSubscriptionStatus: "cancel_at_period_end",
+        membershipNextBillingAt: null,
+        membershipExpiredAt: FieldValue.serverTimestamp(),
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      return ownerUid;
+    }
+    return null;
   });
+  if (membershipUid) await syncProfilePlanVisibility(membershipUid, "basic");
   await resolvePaymentMonitoringRecords(orderNumber, "refund", "provider-confirmed-refund");
 };
 
@@ -3160,7 +4878,7 @@ export const monitorStalePaymentOperations = onSchedule(
     timeZone: "Asia/Seoul",
     memory: "256MiB",
     timeoutSeconds: 120,
-    secrets: [tossSecretKey],
+    secrets: [tossSecretKey, tossSalesSecretKey, tossBillingSecretKey],
   },
   async () => {
     const snapshot = await db.collection("tossPaymentOrders")
@@ -3214,7 +4932,10 @@ export const monitorStalePaymentOperations = onSchedule(
       await Promise.all(stale.slice(offset, offset + 5).map(async (document) => {
         const data = document.data();
         try {
-          const provider = await fetchTossPaymentByOrderId(document.id);
+          const secretRole = tossSecretRoleForPayment(data);
+          const provider = await fetchTossPaymentByOrderId(document.id, secretRole === "sales"
+            ? tossSalesSecretKey.value()
+            : secretRole === "billing" ? tossBillingSecretKey.value() : tossSecretKey.value());
           const decision = decidePaymentReconciliation({
             orderId: document.id,
             localStatus: data.status,
@@ -3225,6 +4946,8 @@ export const monitorStalePaymentOperations = onSchedule(
             providerTotalAmount: provider.totalAmount,
             providerStatus: provider.status,
             providerCancels: provider.cancels,
+            localPaymentKey: data.status === "REFUNDING" ? data.paymentKey : data.pendingPaymentKey,
+            providerPaymentKey: provider.paymentKey,
           });
           if (decision.action === "finalize-payment") await finalizeReconciledPayment(document, provider);
           else if (decision.action === "finalize-refund") await finalizeReconciledRefund(document, provider);
@@ -3260,6 +4983,62 @@ export const monitorStalePaymentOperations = onSchedule(
   },
 );
 
+export const monitorStaleInitialMembershipBillings = onSchedule(
+  {
+    region: "asia-northeast3",
+    schedule: "every 15 minutes",
+    timeZone: "Asia/Seoul",
+    memory: "256MiB",
+    timeoutSeconds: 120,
+    secrets: [tossBillingSecretKey],
+  },
+  async () => {
+    const snapshot = await db.collection("membershipBillingAttempts")
+      .where("status", "==", "PROCESSING")
+      .limit(50)
+      .get();
+    const staleBefore = Date.now() - 10 * 60 * 1000;
+    const stale = snapshot.docs.filter((document) => {
+      const data = document.data();
+      return data.kind === "initial"
+        && data.createdAt instanceof Timestamp
+        && data.createdAt.toMillis() <= staleBefore;
+    });
+    for (const document of stale) {
+      const attempt = document.data();
+      const orderNumber = cleanString(attempt.orderNumber, 64).toUpperCase();
+      try {
+        const provider = await fetchTossPaymentByOrderId(orderNumber, tossBillingSecretKey.value());
+        const result = await recoverInitialMembershipBillingAttempt(document, provider);
+        if (result.recovered) {
+          await resolvePaymentMonitoringRecords(orderNumber, "confirmation", "provider-confirmed-initial-billing");
+          await db.collection("paymentIncidents").doc(`${orderNumber}-stale-initial-billing`).set({
+            status: "resolved",
+            resolution: "provider-confirmed-initial-billing",
+            resolvedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          }, {merge: true});
+          logger.info("Stale initial membership billing reconciled", {orderNumber});
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? cleanString(error.message, 160) : "initial-billing-reconciliation-error";
+        const incidentRef = db.collection("paymentIncidents").doc(`${orderNumber}-stale-initial-billing`);
+        await incidentRef.set({
+          orderNumber,
+          kind: "stale-initial-billing",
+          status: "open",
+          details: {reconciliationReason: reason},
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+        logger.error("Stale initial membership billing requires reconciliation", paymentOperationalEvent(
+          OPERATIONAL_EVENT_CODES.paymentReconciliationFailed,
+          {orderNumber, reason},
+        ));
+      }
+    }
+  },
+);
+
 export const reportOpenPaymentIncidents = onSchedule(
   {
     region: "asia-northeast3",
@@ -3288,7 +5067,7 @@ export const expireBankTransferOrders = onSchedule(
   {region: "asia-northeast3", schedule: "every 60 minutes", timeZone: "Asia/Seoul"},
   async () => {
     const snapshot = await db.collection("tossPaymentOrders")
-      .where("status", "in", ["WAITING_DEPOSIT", "DEPOSIT_REPORTED"])
+      .where("status", "in", ["READY", "WAITING_DEPOSIT", "DEPOSIT_REPORTED"])
       .limit(500)
       .get();
     const now = Date.now();
@@ -3297,18 +5076,315 @@ export const expireBankTransferOrders = onSchedule(
       return value instanceof Timestamp && value.toMillis() <= now;
     });
     if (!expired.length) return;
+    for (const document of expired) {
+      await db.runTransaction(async (transaction) => {
+        const current = await transaction.get(document.ref);
+        const data = current.data();
+        if (!data || !["READY", "WAITING_DEPOSIT", "DEPOSIT_REPORTED"].includes(data.status)) return;
+        const restored = data.inventoryReserved === true && !data.inventoryRestoredAt
+          ? await adjustReservedInventory(transaction, data, "restore")
+          : false;
+        transaction.update(document.ref, {
+          status: "EXPIRED",
+          expiredAt: FieldValue.serverTimestamp(),
+          ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+        });
+        if (data.salesOrderId && data.ownerUid) {
+          transaction.update(
+            db.collection("users").doc(String(data.ownerUid)).collection("sales_orders").doc(String(data.salesOrderId)),
+            {status: "cancelled", ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {})},
+          );
+        }
+      });
+    }
+  },
+);
+
+const processDueMembershipSubscription = async (subscriptionRef: DocumentReference) => {
+  const now = new Date();
+  const leaseId = randomUUID();
+  const claimed = await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(subscriptionRef);
+    const data = snapshot.data();
+    const billingAttemptAt = data?.billingAttemptAt instanceof Timestamp ? data.billingAttemptAt.toDate() : null;
+    const leaseExpiresAt = data?.billingLeaseExpiresAt instanceof Timestamp ? data.billingLeaseExpiresAt.toDate() : null;
+    if (!data || !shouldRunSubscriptionCharge({
+      billingCycle: data.billingCycle,
+      status: data.status,
+      cancelAtPeriodEnd: data.cancelAtPeriodEnd,
+      billingAttemptAt,
+      now,
+    }) || hasActiveBillingLease(leaseExpiresAt, now)) return null;
+    const dueAt = data.nextBillingAt instanceof Timestamp ? data.nextBillingAt.toDate() : null;
+    const planId = data.planId as PaidMembershipPlan;
+    const plan = paidMembershipPlans[planId];
+    if (!dueAt || !plan || !data.billingKey || typeof data.customerKey !== "string") return null;
+    const billingCycle: MembershipBillingCycle = data.billingCycle === "annual" ? "annual" : "monthly";
+    const amount = Number.isSafeInteger(data.amount) && Number(data.amount) > 0
+      ? Number(data.amount)
+      : membershipBillingAmount(plan, billingCycle);
+    const billingLabel = membershipBillingLabel(billingCycle);
+    const attemptRef = db.collection("membershipBillingAttempts").doc(billingCycleId(subscriptionRef.id, dueAt));
+    const attemptSnapshot = await transaction.get(attemptRef);
+    const existingAttempt = attemptSnapshot.data();
+    if (existingAttempt?.status === "PAID") {
+      const nextBillingAt = addBillingPeriodUtc(dueAt, billingCycle);
+      transaction.set(subscriptionRef, {
+        status: "active",
+        periodStartedAt: Timestamp.fromDate(dueAt),
+        periodEndsAt: Timestamp.fromDate(nextBillingAt),
+        nextBillingAt: Timestamp.fromDate(nextBillingAt),
+        billingAttemptAt: Timestamp.fromDate(nextBillingAt),
+        billingLeaseId: FieldValue.delete(),
+        billingLeaseExpiresAt: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      transaction.set(db.collection("users").doc(subscriptionRef.id), {
+        membershipPlan: planId,
+        membershipSubscriptionStatus: "active",
+        membershipPeriodStartedAt: Timestamp.fromDate(dueAt),
+        membershipPeriodEndsAt: Timestamp.fromDate(nextBillingAt),
+        membershipNextBillingAt: Timestamp.fromDate(nextBillingAt),
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      return null;
+    }
+    const attempt = existingAttempt || {
+      ownerUid: subscriptionRef.id,
+      planId,
+      billingCycle,
+      amount,
+      dueAt: Timestamp.fromDate(dueAt),
+      orderNumber: createMembershipOrderNumber(),
+      idempotencyKey: randomUUID(),
+      kind: "recurring",
+      status: "PROCESSING",
+      createdAt: FieldValue.serverTimestamp(),
+    };
+    if (!attemptSnapshot.exists) transaction.create(attemptRef, attempt);
+    transaction.set(subscriptionRef, {
+      billingLeaseId: leaseId,
+      billingLeaseExpiresAt: Timestamp.fromMillis(now.getTime() + 10 * 60 * 1000),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+    return {
+      uid: subscriptionRef.id,
+      planId,
+      plan,
+      billingCycle,
+      billingLabel,
+      amount,
+      dueAt,
+      attemptRef,
+      orderNumber: String(attempt.orderNumber),
+      idempotencyKey: String(attempt.idempotencyKey),
+      customerKey: String(data.customerKey),
+      encryptedBillingKey: data.billingKey as EncryptedSecret,
+      paymentMethodSummary: cleanString(data.paymentMethodSummary, 80) || "등록된 카드",
+    };
+  });
+  if (!claimed) return;
+
+  let billingKey = "";
+  try {
+    billingKey = decryptSecret(claimed.encryptedBillingKey, tossBillingEncryptionKey.value());
+  } catch (error) {
     const batch = db.batch();
-    expired.forEach((document) => {
-      const data = document.data();
-      batch.update(document.ref, {status: "EXPIRED", expiredAt: FieldValue.serverTimestamp()});
-      if (data.salesOrderId && data.ownerUid) {
-        batch.update(
-          db.collection("users").doc(String(data.ownerUid)).collection("sales_orders").doc(String(data.salesOrderId)),
-          {status: "cancelled"},
-        );
-      }
-    });
+    batch.set(subscriptionRef, {status: "past_due", billingAttemptAt: null, billingLeaseId: FieldValue.delete(), billingLeaseExpiresAt: FieldValue.delete(), lastErrorCode: "BILLING_KEY_DECRYPTION_FAILED", updatedAt: FieldValue.serverTimestamp()}, {merge: true});
+    batch.set(db.collection("users").doc(claimed.uid), {membershipPreviousPlan: claimed.planId, membershipPlan: "basic", membershipSubscriptionStatus: "past_due", membershipExpiredAt: FieldValue.serverTimestamp(), membershipUpdatedAt: FieldValue.serverTimestamp()}, {merge: true});
     await batch.commit();
+    await syncProfilePlanVisibility(claimed.uid, "basic");
+    logger.error("Membership billing key decryption failed", {uid: claimed.uid, error: error instanceof Error ? error.name : "unknown"});
+    return;
+  }
+  const account = await getAuth().getUser(claimed.uid).catch(() => null);
+  const charge = await requestTossBillingCharge({
+    billingKey,
+    customerKey: claimed.customerKey,
+    amount: claimed.amount,
+    orderId: claimed.orderNumber,
+    orderName: `LinkZip ${claimed.plan.name} ${claimed.billingLabel} 구독`,
+    idempotencyKey: claimed.idempotencyKey,
+    customerEmail: account?.email,
+    customerName: account?.displayName,
+  });
+  if (!charge.ok) {
+    const details = tossErrorDetails(charge.result);
+    const retryAt = charge.retryable ? Timestamp.fromMillis(Date.now() + 60 * 60 * 1000) : null;
+    await db.runTransaction(async (transaction) => {
+      const current = await transaction.get(subscriptionRef);
+      if (current.data()?.billingLeaseId !== leaseId) return;
+      transaction.set(claimed.attemptRef, {
+        status: charge.retryable ? "PROCESSING" : "FAILED",
+        lastErrorCode: details.code,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      transaction.set(subscriptionRef, {
+        status: "past_due",
+        billingAttemptAt: retryAt,
+        consecutiveFailures: FieldValue.increment(1),
+        lastErrorCode: details.code,
+        billingLeaseId: FieldValue.delete(),
+        billingLeaseExpiresAt: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      transaction.set(db.collection("users").doc(claimed.uid), {
+        membershipSubscriptionStatus: "past_due",
+        ...(!charge.retryable ? {
+          membershipPreviousPlan: claimed.planId,
+          membershipPlan: "basic",
+          membershipExpiredAt: FieldValue.serverTimestamp(),
+        } : {}),
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+    });
+    if (!charge.retryable) await syncProfilePlanVisibility(claimed.uid, "basic");
+    logger.warn("Recurring membership charge failed", {uid: claimed.uid, code: details.code, retryable: charge.retryable});
+    return;
+  }
+  const paymentKey = cleanString(charge.result.paymentKey, 200);
+  if (!providerPaymentMatches({
+    orderId: claimed.orderNumber,
+    amount: claimed.amount,
+    paymentKey,
+    provider: charge.result,
+  })) {
+    const batch = db.batch();
+    batch.set(subscriptionRef, {status: "past_due", billingAttemptAt: null, billingLeaseId: FieldValue.delete(), billingLeaseExpiresAt: FieldValue.delete(), lastErrorCode: "BILLING_RESPONSE_MISMATCH", updatedAt: FieldValue.serverTimestamp()}, {merge: true});
+    batch.set(db.collection("users").doc(claimed.uid), {membershipPreviousPlan: claimed.planId, membershipPlan: "basic", membershipSubscriptionStatus: "past_due", membershipExpiredAt: FieldValue.serverTimestamp(), membershipUpdatedAt: FieldValue.serverTimestamp()}, {merge: true});
+    await batch.commit();
+    await syncProfilePlanVisibility(claimed.uid, "basic");
+    logger.error("Recurring membership response mismatch", {uid: claimed.uid, orderNumber: claimed.orderNumber});
+    return;
+  }
+  const nextBillingAt = addBillingPeriodUtc(claimed.dueAt, claimed.billingCycle);
+  const approvedAt = cleanString(charge.result.approvedAt, 80) || null;
+  await db.runTransaction(async (transaction) => {
+    const current = await transaction.get(subscriptionRef);
+    if (current.data()?.billingLeaseId !== leaseId) return;
+    transaction.set(claimed.attemptRef, {status: "PAID", paymentKey, approvedAt, paidAt: FieldValue.serverTimestamp()}, {merge: true});
+    transaction.set(db.collection("tossPaymentOrders").doc(claimed.orderNumber), {
+      kind: "membership",
+      ownerUid: claimed.uid,
+      planId: claimed.planId,
+      planName: claimed.plan.name,
+      billingCycle: claimed.billingCycle,
+      productName: `LinkZip ${claimed.plan.name} ${claimed.billingLabel} 구독`,
+      amount: claimed.amount,
+      paymentProvider: "toss_billing",
+      status: "PAID",
+      paymentKey,
+      paymentMethod: claimed.paymentMethodSummary,
+      approvedAt,
+      periodStartedAt: Timestamp.fromDate(claimed.dueAt),
+      periodEndsAt: Timestamp.fromDate(nextBillingAt),
+      paidAt: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    transaction.set(subscriptionRef, {
+      status: "active",
+      periodStartedAt: Timestamp.fromDate(claimed.dueAt),
+      periodEndsAt: Timestamp.fromDate(nextBillingAt),
+      nextBillingAt: Timestamp.fromDate(nextBillingAt),
+      billingAttemptAt: Timestamp.fromDate(nextBillingAt),
+      consecutiveFailures: 0,
+      lastErrorCode: FieldValue.delete(),
+      lastOrderNumber: claimed.orderNumber,
+      lastApprovedAt: approvedAt,
+      billingLeaseId: FieldValue.delete(),
+      billingLeaseExpiresAt: FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+    transaction.set(db.collection("users").doc(claimed.uid), {
+      membershipPlan: claimed.planId,
+      membershipBillingCycle: claimed.billingCycle,
+      membershipSubscriptionStatus: "active",
+      membershipPeriodStartedAt: Timestamp.fromDate(claimed.dueAt),
+      membershipPeriodEndsAt: Timestamp.fromDate(nextBillingAt),
+      membershipNextBillingAt: Timestamp.fromDate(nextBillingAt),
+      membershipPaymentProvider: "toss_billing",
+      membershipUpdatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+  });
+  await syncProfilePlanVisibility(claimed.uid, claimed.planId);
+};
+
+export const chargeDueMembershipSubscriptions = onSchedule(
+  {
+    schedule: "every 60 minutes",
+    timeZone: "Asia/Seoul",
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 540,
+    secrets: [tossBillingSecretKey, tossBillingEncryptionKey],
+  },
+  async () => {
+    const snapshot = await db.collection("membershipSubscriptions")
+      .where("billingAttemptAt", "<=", Timestamp.now())
+      .limit(100)
+      .get();
+    for (const document of snapshot.docs) {
+      await processDueMembershipSubscription(document.ref);
+    }
+  },
+);
+
+export const finalizeCanceledMembershipSubscriptions = onSchedule(
+  {
+    schedule: "every 60 minutes",
+    timeZone: "Asia/Seoul",
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 300,
+    secrets: [tossBillingSecretKey, tossBillingEncryptionKey],
+  },
+  async () => {
+    const snapshot = await db.collection("membershipSubscriptions")
+      .where("periodEndsAt", "<=", Timestamp.now())
+      .limit(100)
+      .get();
+    const canceled = snapshot.docs.filter((document) => {
+      const data = document.data();
+      return data.cancelAtPeriodEnd === true && (data.status === "cancel_at_period_end" || data.billingKeyDeletionPending === true);
+    });
+    for (const document of canceled) {
+      const data = document.data();
+      let providerKeyDeleted = false;
+      if (data.billingKey) {
+        try {
+          const billingKey = decryptSecret(data.billingKey as EncryptedSecret, tossBillingEncryptionKey.value());
+          const tossResponse = await fetch(`https://api.tosspayments.com/v1/billing/${encodeURIComponent(billingKey)}`, {
+            method: "DELETE",
+            headers: {Authorization: tossBillingBasicAuthorization()},
+            signal: AbortSignal.timeout(30_000),
+          });
+          providerKeyDeleted = tossResponse.ok;
+        } catch {
+          providerKeyDeleted = false;
+        }
+      } else {
+        providerKeyDeleted = true;
+      }
+      const batch = db.batch();
+      batch.set(document.ref, {
+        status: "canceled",
+        billingAttemptAt: null,
+        billingKeyDeletionPending: !providerKeyDeleted,
+        ...(providerKeyDeleted ? {billingKey: FieldValue.delete()} : {}),
+        canceledAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      batch.set(db.collection("users").doc(document.id), {
+        membershipPreviousPlan: data.planId,
+        membershipPlan: "basic",
+        membershipSubscriptionStatus: "canceled",
+        membershipNextBillingAt: null,
+        membershipExpiredAt: FieldValue.serverTimestamp(),
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      await batch.commit();
+      await syncProfilePlanVisibility(document.id, "basic");
+    }
   },
 );
 
@@ -3329,6 +5405,7 @@ export const expireMembershipPlans = onSchedule(
       const data = document.data();
       const plan = data.membershipPlan;
       return data.membershipGrant !== BETA_LIFETIME_PREMIUM_GRANT
+        && data.membershipPaymentProvider !== "toss_billing"
         && (plan === "standard" || plan === "premium");
     });
     if (expired.length === 0) return;
@@ -3555,6 +5632,221 @@ export const downloadSharedFile = onRequest(
   },
 );
 
+export const requestSalesAftercare = onRequest(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20, invoker: "public"},
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    const authenticatedBuyer = await optionalAuthenticatedUser(request);
+    const authenticatedEmail = authenticatedBuyer?.email_verified === true
+      ? normalizeOrderLookupEmail(authenticatedBuyer.email)
+      : "";
+    const ownerUid = cleanString(request.body?.ownerUid, 128);
+    const orderNumber = cleanString(request.body?.orderNumber, 64).toUpperCase();
+    const normalizedPhone = cleanString(request.body?.buyerContact, 50).replace(/\D/g, "");
+    const requestType = ["exchange", "return", "refund"].includes(request.body?.type) ? request.body.type as "exchange" | "return" | "refund" : null;
+    const reason = cleanString(request.body?.reason, 200);
+    const detail = cleanString(request.body?.detail, 1000);
+    if (!isValidFirebaseUid(ownerUid) || !/^LZ-\d{8}-(?:[A-Z0-9]{6}|[A-F0-9]{10})$/.test(orderNumber) || (!authenticatedBuyer && normalizedPhone.length < 9) || !requestType || !reason) {
+      response.status(400).json({message: "주문 정보와 요청 사유를 정확히 입력해주세요."});
+      return;
+    }
+    if (!await allowHttpRequestWithinLimit(request, response, {
+      scope: "sales-aftercare-request",
+      subjectSuffix: `${ownerUid}:${orderNumber}`,
+      maxRequests: 5,
+      windowMs: 60 * 60 * 1000,
+    })) return;
+    const snapshot = await db.collection("users").doc(ownerUid).collection("sales_orders")
+      .where("orderNumber", "==", orderNumber).limit(1).get();
+    const document = snapshot.docs.find((item) => authenticatedBuyer
+      ? orderMatchesBuyerIdentity(item.data(), {uid: authenticatedBuyer.uid, email: authenticatedEmail})
+      : normalizeOrderLookupPhone(item.data().buyerContactNormalized) === normalizedPhone);
+    if (!document) {
+      response.status(404).json({message: "본인 주문으로 확인되지 않습니다. 주문 정보를 다시 확인해주세요."});
+      return;
+    }
+    try {
+      const result = await db.runTransaction(async (transaction) => {
+        const current = await transaction.get(document.ref);
+        const data = current.data();
+        if (!data || data.status !== "paid") throw new Error("ORDER_NOT_PAID");
+        if (data.salesType === "digital_file" && requestType !== "refund") throw new Error("DIGITAL_REFUND_ONLY");
+        if (data.afterSalesStatus && data.afterSalesStatus !== "none") throw new Error("REQUEST_EXISTS");
+        const afterSalesStatus = `${requestType}_requested`;
+        const requestedAt = new Date().toISOString();
+        const history = Array.isArray(data.statusHistory) ? data.statusHistory.slice(-99) : [];
+        transaction.update(document.ref, {
+          afterSalesStatus,
+          afterSalesRequest: {type: requestType, reason, detail, requestedAt},
+          statusHistory: [...history, {
+            id: randomUUID(), from: "요청 없음", to: requestType === "exchange" ? "교환 요청" : requestType === "return" ? "반품 요청" : "환불 요청",
+            reason: "구매자 직접 요청", note: reason, actorUid: "buyer", actorLabel: "구매자", createdAt: requestedAt,
+          }],
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return {afterSalesStatus, requestedAt};
+      });
+      response.status(200).json(result);
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      const messages: Record<string, string> = {
+        ORDER_NOT_PAID: "결제가 완료된 주문만 요청할 수 있습니다.",
+        DIGITAL_REFUND_ONLY: "디지털 상품은 환불 요청만 접수할 수 있습니다.",
+        REQUEST_EXISTS: "이미 접수된 요청이 있습니다. 판매자 답변을 확인해주세요.",
+      };
+      response.status(code === "REQUEST_EXISTS" ? 409 : 400).json({message: messages[code] || "요청을 접수하지 못했습니다."});
+    }
+  },
+);
+
+export const shipSalesOrder = onRequest(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 30, invoker: "public", secrets: [resendApiKey]},
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let caller: Awaited<ReturnType<typeof requireAuthenticatedUser>>;
+    try {
+      caller = await requireAuthenticatedUser(request);
+    } catch {
+      response.status(401).json({message: "로그인이 필요합니다."});
+      return;
+    }
+    const orderId = cleanString(request.body?.orderId, 128);
+    const carrier = cleanString(request.body?.carrier, 60);
+    const trackingNumber = cleanString(request.body?.trackingNumber, 100);
+    const notifyBuyer = request.body?.notifyBuyer === true;
+    if (!orderId || !carrier || !trackingNumber) {
+      response.status(400).json({message: "택배사와 운송장 번호를 모두 입력해주세요."});
+      return;
+    }
+    const orderRef = db.collection("users").doc(caller.uid).collection("sales_orders").doc(orderId);
+    let orderData: FirebaseFirestore.DocumentData = {};
+    try {
+      await db.runTransaction(async (transaction) => {
+        const snapshot = await transaction.get(orderRef);
+        const data = snapshot.data();
+        if (!snapshot.exists || !data) throw new Error("ORDER_NOT_FOUND");
+        if (data.status !== "paid" || data.salesType !== "product" || !["payment_pending", "preparing"].includes(data.fulfillmentStatus)) throw new Error("INVALID_STATUS");
+        orderData = data;
+        const shippedAt = new Date().toISOString();
+        const history = Array.isArray(data.statusHistory) ? data.statusHistory.slice(-99) : [];
+        transaction.update(orderRef, {
+          fulfillmentStatus: "shipping", carrier, trackingNumber, shippedAt,
+          statusHistory: [...history, {
+            id: randomUUID(), from: data.fulfillmentStatus === "payment_pending" ? "결제 확인 전" : "상품 준비 중", to: "배송 중",
+            reason: "운송장 등록 및 발송", actorUid: caller.uid, actorLabel: "판매자", createdAt: shippedAt,
+          }],
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      response.status(code === "ORDER_NOT_FOUND" ? 404 : 409).json({message: code === "ORDER_NOT_FOUND" ? "주문을 찾을 수 없습니다." : "현재 주문 상태에서는 발송 처리할 수 없습니다. 새로고침 후 확인해주세요."});
+      return;
+    }
+    let notificationStatus: "skipped" | "no_email" | "sent" | "failed" = notifyBuyer ? "no_email" : "skipped";
+    const buyerEmail = cleanString(orderData.buyerEmail, 200).toLowerCase();
+    if (notifyBuyer && /^\S+@\S+\.\S+$/.test(buyerEmail)) {
+      try {
+        const mailResponse = await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {Authorization: `Bearer ${resendApiKey.value()}`, "Content-Type": "application/json", "User-Agent": "linkzip-firebase-functions/1.0"},
+          body: JSON.stringify({
+            from: "Linkzip <no-reply@linkzip.kr>", to: [buyerEmail], subject: `[Linkzip] ${cleanString(orderData.productName, 100)} 상품이 발송됐어요`,
+            text: `${cleanString(orderData.buyerName, 50)}님, 주문하신 ${cleanString(orderData.productName, 100)} 상품이 발송됐습니다.\n\n주문번호: ${cleanString(orderData.orderNumber, 64)}\n택배사: ${carrier}\n운송장 번호: ${trackingNumber}\n\n스토어의 주문조회에서 배송 상태를 확인할 수 있습니다.`,
+          }),
+        });
+        notificationStatus = mailResponse.ok ? "sent" : "failed";
+        if (!mailResponse.ok) logger.error("Shipping email failed", {orderId, status: mailResponse.status});
+      } catch (error) {
+        notificationStatus = "failed";
+        logger.error("Shipping email failed", {orderId, error});
+      }
+    }
+    response.status(200).json({orderId, fulfillmentStatus: "shipping", carrier, trackingNumber, notificationStatus});
+  },
+);
+
+export const cancelSalesOrder = onRequest(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 30, invoker: "public"},
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let caller: Awaited<ReturnType<typeof requireAuthenticatedUser>>;
+    try { caller = await requireAuthenticatedUser(request); } catch { response.status(401).json({message: "로그인이 필요합니다."}); return; }
+    const orderId = cleanString(request.body?.orderId, 128);
+    if (!orderId) { response.status(400).json({message: "주문 정보를 확인해주세요."}); return; }
+    const salesOrderRef = db.collection("users").doc(caller.uid).collection("sales_orders").doc(orderId);
+    try {
+      await db.runTransaction(async (transaction) => {
+        const salesSnapshot = await transaction.get(salesOrderRef);
+        const salesData = salesSnapshot.data();
+        if (!salesSnapshot.exists || !salesData) throw new Error("ORDER_NOT_FOUND");
+        if (salesData.status !== "pending") throw new Error("INVALID_STATUS");
+        const paymentRef = db.collection("tossPaymentOrders").doc(cleanString(salesData.orderNumber, 64));
+        const paymentSnapshot = await transaction.get(paymentRef);
+        const paymentData = paymentSnapshot.data();
+        if (!paymentSnapshot.exists || !paymentData || paymentData.ownerUid !== caller.uid || !["READY", "WAITING_DEPOSIT", "DEPOSIT_REPORTED"].includes(paymentData.status)) throw new Error("INVALID_STATUS");
+        const restored = paymentData.inventoryReserved === true && !paymentData.inventoryRestoredAt
+          ? await adjustReservedInventory(transaction, paymentData, "restore")
+          : false;
+        transaction.update(paymentRef, {status: "CANCELLED", cancelledAt: FieldValue.serverTimestamp(), ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {})});
+        transaction.update(salesOrderRef, {status: "cancelled", updatedAt: FieldValue.serverTimestamp(), ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {})});
+      });
+      response.status(200).json({orderId, status: "cancelled"});
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      response.status(code === "ORDER_NOT_FOUND" ? 404 : 409).json({message: code === "ORDER_NOT_FOUND" ? "주문을 찾을 수 없습니다." : "이미 결제되었거나 처리 중인 주문은 이 화면에서 취소할 수 없습니다."});
+    }
+  },
+);
+
+export const completeSalesAftercare = onRequest(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 30, invoker: "public"},
+  async (request, response) => {
+    if (!setPublicPostCors(request, response)) return;
+    let caller: Awaited<ReturnType<typeof requireAuthenticatedUser>>;
+    try { caller = await requireAuthenticatedUser(request); } catch { response.status(401).json({message: "로그인이 필요합니다."}); return; }
+    const orderId = cleanString(request.body?.orderId, 128);
+    const nextState = request.body?.nextState === "return_completed" ? "return_completed"
+      : request.body?.nextState === "exchange_completed" ? "exchange_completed" : null;
+    const sellerResponse = cleanString(request.body?.sellerResponse, 1000);
+    if (!orderId || !nextState) { response.status(400).json({message: "처리할 요청 정보를 확인해주세요."}); return; }
+    const salesOrderRef = db.collection("users").doc(caller.uid).collection("sales_orders").doc(orderId);
+    try {
+      await db.runTransaction(async (transaction) => {
+        const salesSnapshot = await transaction.get(salesOrderRef);
+        const salesData = salesSnapshot.data();
+        if (!salesSnapshot.exists || !salesData) throw new Error("ORDER_NOT_FOUND");
+        const expectedState = nextState === "return_completed" ? "return_processing" : "exchange_processing";
+        if (salesData.afterSalesStatus !== expectedState) throw new Error("INVALID_STATUS");
+        const paymentRef = db.collection("tossPaymentOrders").doc(cleanString(salesData.orderNumber, 64));
+        const paymentSnapshot = await transaction.get(paymentRef);
+        const paymentData = paymentSnapshot.data();
+        const restored = nextState === "return_completed" && paymentData?.inventoryReserved === true && !paymentData.inventoryRestoredAt
+          ? await adjustReservedInventory(transaction, paymentData, "restore")
+          : false;
+        const completedAt = new Date().toISOString();
+        const history = Array.isArray(salesData.statusHistory) ? salesData.statusHistory.slice(-99) : [];
+        transaction.update(salesOrderRef, {
+          afterSalesStatus: nextState,
+          afterSalesRequest: {...salesData.afterSalesRequest, sellerResponse, completedAt},
+          statusHistory: [...history, {
+            id: randomUUID(), from: expectedState === "return_processing" ? "반품 처리 중" : "교환 처리 중",
+            to: nextState === "return_completed" ? "반품 완료" : "교환 완료", reason: "요청 처리 완료",
+            note: sellerResponse, actorUid: caller.uid, actorLabel: "판매자", createdAt: completedAt,
+          }],
+          updatedAt: FieldValue.serverTimestamp(),
+          ...(restored ? {inventoryRestoredAt: FieldValue.serverTimestamp()} : {}),
+        });
+        if (paymentSnapshot.exists && restored) transaction.update(paymentRef, {inventoryRestoredAt: FieldValue.serverTimestamp()});
+      });
+      response.status(200).json({orderId, afterSalesStatus: nextState});
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "";
+      response.status(code === "ORDER_NOT_FOUND" ? 404 : 409).json({message: code === "ORDER_NOT_FOUND" ? "주문을 찾을 수 없습니다." : "현재 요청 상태에서는 완료 처리할 수 없습니다. 새로고침 후 확인해주세요."});
+    }
+  },
+);
+
 export const lookupSalesOrder = onRequest(
   {
     region: "asia-northeast3",
@@ -3568,7 +5860,7 @@ export const lookupSalesOrder = onRequest(
     if (orderLookupOrigins.has(origin)) response.set("Access-Control-Allow-Origin", origin);
     response.set("Vary", "Origin");
     if (request.method === "OPTIONS") {
-      response.set("Access-Control-Allow-Headers", "Content-Type");
+      response.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
       response.set("Access-Control-Allow-Methods", "POST");
       response.status(204).send("");
       return;
@@ -3611,20 +5903,55 @@ export const lookupSalesOrder = onRequest(
       return;
     }
 
+    const authenticatedBuyer = await optionalAuthenticatedUser(request);
+    const authenticatedEmail = authenticatedBuyer?.email_verified === true
+      ? normalizeOrderLookupEmail(authenticatedBuyer.email)
+      : "";
     const ownerUid = typeof request.body?.ownerUid === "string" ? request.body.ownerUid.trim() : "";
     const orderNumber = cleanString(request.body?.orderNumber, 64).toUpperCase();
-    const normalizedPhone = cleanString(request.body?.buyerContact, 50).replace(/\D/g, "");
-    const isOrderNumber = /^LZ-\d{8}-(?:[A-Z0-9]{6}|[A-F0-9]{10})$/.test(orderNumber);
-    if (!/^[A-Za-z0-9_-]{6,128}$/.test(ownerUid) || !isOrderNumber || normalizedPhone.length < 9) {
-      response.status(400).json({message: "주문번호와 휴대폰 번호를 정확히 입력해주세요."});
+    const normalizedPhone = normalizeOrderLookupPhone(request.body?.buyerContact);
+    const normalizedEmail = normalizeOrderLookupEmail(request.body?.buyerEmail);
+    const accountOnly = request.body?.accountOnly === true;
+    const hasValidOrderNumber = !orderNumber || /^LZ-\d{8}-(?:[A-Z0-9]{6}|[A-F0-9]{10})$/.test(orderNumber);
+    const hasGuestIdentity = /^\S+@\S+\.\S+$/.test(normalizedEmail) && normalizedPhone.length >= 9;
+    if (!isValidFirebaseUid(ownerUid) || !hasValidOrderNumber || (!authenticatedBuyer && !hasGuestIdentity)) {
+      response.status(accountOnly && !authenticatedBuyer ? 401 : 400).json({
+        message: accountOnly && !authenticatedBuyer
+          ? "로그인 후 내 주문을 조회해주세요."
+          : "주문할 때 입력한 이메일과 휴대폰 번호를 정확히 입력해주세요.",
+      });
       return;
     }
 
     const ordersRef = db.collection("users").doc(ownerUid).collection("sales_orders");
-    const snapshot = await ordersRef.where("orderNumber", "==", orderNumber).limit(1).get();
-    const matchingDocuments = snapshot.docs.filter((document) =>
-      document.data().buyerContactNormalized === normalizedPhone,
-    );
+    const candidateById = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
+    if (orderNumber) {
+      const snapshot = await ordersRef.where("orderNumber", "==", orderNumber).limit(1).get();
+      snapshot.docs.forEach((document) => candidateById.set(document.id, document));
+    } else if (authenticatedBuyer) {
+      const queries = [ordersRef.where("buyerUid", "==", authenticatedBuyer.uid).limit(50).get()];
+      if (authenticatedEmail) {
+        queries.push(
+          ordersRef.where("buyerEmailNormalized", "==", authenticatedEmail).limit(50).get(),
+          ordersRef.where("buyerEmail", "==", authenticatedEmail).limit(50).get(),
+        );
+      }
+      const snapshots = await Promise.all(queries);
+      snapshots.forEach((snapshot) => snapshot.docs.forEach((document) => candidateById.set(document.id, document)));
+    } else {
+      const snapshot = await ordersRef.where("buyerContactNormalized", "==", normalizedPhone).limit(100).get();
+      snapshot.docs.forEach((document) => candidateById.set(document.id, document));
+    }
+    const matchingDocuments = [...candidateById.values()]
+      .filter((document) => orderMatchesBuyerIdentity(document.data(), authenticatedBuyer
+        ? {uid: authenticatedBuyer.uid, email: authenticatedEmail}
+        : {email: normalizedEmail, phone: normalizedPhone}))
+      .sort((left, right) => {
+        const leftAt = left.data().createdAt instanceof Timestamp ? left.data().createdAt.toMillis() : 0;
+        const rightAt = right.data().createdAt instanceof Timestamp ? right.data().createdAt.toMillis() : 0;
+        return rightAt - leftAt;
+      })
+      .slice(0, 50);
 
     const orders = await Promise.all(matchingDocuments.map(async (document) => {
       const data = document.data();
@@ -3647,6 +5974,15 @@ export const lookupSalesOrder = onRequest(
           ? data.fulfillmentStatus : "payment_pending",
         carrier: typeof data.carrier === "string" ? data.carrier : "",
         trackingNumber: typeof data.trackingNumber === "string" ? data.trackingNumber : "",
+        afterSalesStatus: typeof data.afterSalesStatus === "string" ? data.afterSalesStatus : "none",
+        afterSalesRequest: data.afterSalesRequest && typeof data.afterSalesRequest === "object" ? {
+          type: cleanString(data.afterSalesRequest.type, 20),
+          reason: cleanString(data.afterSalesRequest.reason, 200),
+          detail: cleanString(data.afterSalesRequest.detail, 1000),
+          requestedAt: cleanString(data.afterSalesRequest.requestedAt, 50),
+          sellerResponse: cleanString(data.afterSalesRequest.sellerResponse, 1000),
+          completedAt: cleanString(data.afterSalesRequest.completedAt, 50),
+        } : null,
         createdAt,
         ...digitalDownload,
       };
@@ -4011,10 +6347,12 @@ export const startInstagramOAuth = onCall(
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
     await requireInstagramPlan(request.auth.uid);
+    const {profileId} = await requireInstagramProfile(request.auth.uid, request.data?.profileId);
 
     const state = randomOAuthState();
     await db.collection("metaInstagramOAuthStates").doc(hashOAuthState(state)).set({
       uid: request.auth.uid,
+      profileId,
       returnOrigin: instagramReturnOrigin(request.data?.returnOrigin),
       createdAt: FieldValue.serverTimestamp(),
       expiresAt: Timestamp.fromMillis(Date.now() + 10 * 60 * 1000),
@@ -4068,6 +6406,7 @@ export const instagramOAuthCallback = onRequest(
       });
       const stateRef = db.collection("metaInstagramOAuthStates").doc(hashOAuthState(state));
       let uid = "";
+      let profileId = "primary";
       await db.runTransaction(async (transaction) => {
         const snapshot = await transaction.get(stateRef);
         const data = snapshot.data();
@@ -4079,10 +6418,12 @@ export const instagramOAuthCallback = onRequest(
           throw new Error("Expired OAuth state");
         }
         uid = data.uid;
+        profileId = instagramProfileId(data.profileId);
         transaction.update(stateRef, {used: true, usedAt: FieldValue.serverTimestamp()});
       });
 
       await requireInstagramPlan(uid);
+      const {connectionRef} = await requireInstagramProfile(uid, profileId);
 
       const shortToken = await exchangeAuthorizationCode(code, instagramRedirectUri);
       logger.info("Instagram OAuth short-lived token exchanged", {
@@ -4095,15 +6436,35 @@ export const instagramOAuthCallback = onRequest(
       logger.info("Instagram OAuth long-lived token exchanged");
       const profile = await fetchInstagramProfile(shortToken.userId, longToken.accessToken);
       logger.info("Instagram OAuth profile loaded");
-      await subscribeInstagramWebhooks(shortToken.userId, longToken.accessToken);
+      await subscribeInstagramWebhooks(longToken.accessToken);
       logger.info("Instagram OAuth webhook subscription completed");
 
-      const connectionRef = db.collection("instagramConnections").doc(uid);
-      const existing = await connectionRef.get();
+      const connectionsRef = db.collection("instagramConnections");
+      const [existing, webhookDuplicates, appScopedDuplicates] = await Promise.all([
+        connectionRef.get(),
+        connectionsRef.where("instagramWebhookUserId", "==", profile.webhookUserId).get(),
+        connectionsRef.where("instagramUserId", "==", profile.instagramUserId).get(),
+      ]);
       const existingRules = existing.exists ? normalizeStoredRules(existing.data()?.rules) : [];
-      await connectionRef.set({
+      const duplicateRefs = new Map<string, DocumentReference>();
+      for (const duplicate of [...webhookDuplicates.docs, ...appScopedDuplicates.docs]) {
+        if (duplicate.ref.path !== connectionRef.path) {
+          duplicateRefs.set(duplicate.ref.path, duplicate.ref);
+        }
+      }
+      const connectionBatch = db.batch();
+      for (const duplicateRef of duplicateRefs.values()) {
+        connectionBatch.set(duplicateRef, {
+          status: "disconnected",
+          disconnectedReason: "instagram_account_reassigned",
+          disconnectedAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      }
+      connectionBatch.set(connectionRef, {
         uid,
-        instagramUserId: shortToken.userId,
+        profileId,
+        instagramUserId: profile.instagramUserId,
         // The id webhook deliveries arrive under. Kept separate from
         // instagramUserId because Graph calls still have to use that one.
         instagramWebhookUserId: profile.webhookUserId,
@@ -4122,8 +6483,15 @@ export const instagramOAuthCallback = onRequest(
         connectedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       }, {merge: true});
+      await connectionBatch.commit();
+      if (duplicateRefs.size > 0) {
+        logger.info("Instagram duplicate connections deactivated", {
+          instagramUserId: shortToken.userId,
+          count: duplicateRefs.size,
+        });
+      }
 
-      redirectToInstagramResult(response, "connected", undefined, returnOrigin);
+      redirectToInstagramResult(response, "connected", undefined, returnOrigin, profileId);
     } catch (callbackError) {
       logger.error("Instagram OAuth callback failed", callbackError);
       redirectToInstagramResult(response, "error", "connection_failed", returnOrigin);
@@ -4142,12 +6510,15 @@ export const getInstagramConnectionStatus = onCall(
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
     const instagramAccess = await instagramEntitlementsForUid(request.auth.uid);
     const usageMonth = new Date().toISOString().slice(0, 7);
-    const usageSnapshot = await db.collection("instagramAutomationUsage")
-      .doc(`${request.auth.uid}_${usageMonth}`).get();
-    const snapshot = await db.collection("instagramConnections").doc(request.auth.uid).get();
+    const {profileId, connectionRef} = await requireInstagramProfile(request.auth.uid, request.data?.profileId);
+    const usageSnapshot = await db.doc(profileDocumentPath("instagramAutomationUsage", `${request.auth.uid}_${usageMonth}`, profileId)).get();
+    const snapshot = await connectionRef.get();
     const data = snapshot.data();
     if (!snapshot.exists || data?.status !== "connected") return {
       connected: false,
+      hasSavedConnection: snapshot.exists && Boolean(data?.accessToken),
+      disconnectedReason: typeof data?.disconnectedReason === "string" ? data.disconnectedReason : "",
+      previousUsername: typeof data?.username === "string" ? data.username : "",
       planLocked: false,
       plan: instagramAccess.plan,
       monthlyUsage: Number(usageSnapshot.data()?.count || 0),
@@ -4264,7 +6635,8 @@ export const listInstagramMedia = onCall(
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
     await requireInstagramPlan(request.auth.uid);
-    const snapshot = await db.collection("instagramConnections").doc(request.auth.uid).get();
+    const {connectionRef} = await requireInstagramProfile(request.auth.uid, request.data?.profileId);
+    const snapshot = await connectionRef.get();
     const connection = snapshot.data() as InstagramConnection | undefined;
     if (!snapshot.exists || !connection || connection.status !== "connected") {
       throw new HttpsError("failed-precondition", "인스타그램 계정을 먼저 연결해주세요.");
@@ -4277,7 +6649,11 @@ export const listInstagramMedia = onCall(
       "fields",
       "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,comments_count",
     );
-    url.searchParams.set("limit", "60");
+    // The Meta review post can be older than the most recent 60 uploads on an
+    // active creator account. Request the API's 100-item page so reviewers can
+    // select the documented public test post without broadening access beyond
+    // media that already belongs to the connected professional account.
+    url.searchParams.set("limit", "100");
     const result = await metaFetch(url.toString(), {
       headers: {Authorization: `Bearer ${token}`},
     });
@@ -4368,15 +6744,19 @@ export const saveInstagramAutomationRules = onCall(
         error instanceof Error ? error.message : "자동 답장 규칙이 올바르지 않습니다.",
       );
     }
-    if (entitlements.maxInstagramRules !== null && rules.length > entitlements.maxInstagramRules) {
+    const {connectionRef} = await requireInstagramProfile(request.auth.uid, request.data?.profileId);
+    const connectionSnapshot = await connectionRef.get();
+    if (!connectionSnapshot.exists || connectionSnapshot.data()?.status !== "connected") {
+      throw new HttpsError("failed-precondition", "인스타그램 계정을 먼저 연결해주세요.");
+    }
+    const existingRuleCount = normalizeStoredRules(connectionSnapshot.data()?.rules).length;
+    if (entitlements.maxInstagramRules !== null
+      && rules.length > entitlements.maxInstagramRules
+      && rules.length > existingRuleCount) {
       throw new HttpsError(
         "resource-exhausted",
         `현재 플랜에서는 DM 자동화 규칙을 최대 ${entitlements.maxInstagramRules}개까지 저장할 수 있습니다.`,
       );
-    }
-    const connectionRef = db.collection("instagramConnections").doc(request.auth.uid);
-    if (!(await connectionRef.get()).exists) {
-      throw new HttpsError("failed-precondition", "인스타그램 계정을 먼저 연결해주세요.");
     }
     await connectionRef.update({rules, updatedAt: FieldValue.serverTimestamp()});
     return {saved: true, count: rules.length};
@@ -4392,12 +6772,16 @@ export const disconnectInstagram = onCall(
   },
   async (request) => {
     if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
-    const connectionRef = db.collection("instagramConnections").doc(request.auth.uid);
+    const {connectionRef} = await requireInstagramProfile(request.auth.uid, request.data?.profileId);
     const snapshot = await connectionRef.get();
     if (!snapshot.exists) return {disconnected: true};
 
     const connection = snapshot.data() as InstagramConnection;
     try {
+      if (connection.status !== "connected") {
+        await connectionRef.delete();
+        return {disconnected: true};
+      }
       const token = decryptSecret(connection.accessToken, metaTokenEncryptionKey.value());
       await metaFetch(
         `https://graph.instagram.com/${instagramGraphVersion}/${encodeURIComponent(connection.instagramUserId)}/subscribed_apps`,
@@ -4408,6 +6792,486 @@ export const disconnectInstagram = onCall(
     }
     await connectionRef.delete();
     return {disconnected: true};
+  },
+);
+
+const kakaoConnectionStatus = (data: FirebaseFirestore.DocumentData | undefined) => {
+  if (!data || data.status !== "connected") return {connected: false};
+  const apiKey = typeof data.apiKey === "string" ? data.apiKey : "";
+  return {
+    connected: true,
+    apiKeyMasked: apiKey.length > 8 ? `${apiKey.slice(0, 4)}••••${apiKey.slice(-4)}` : "••••••••",
+    senderPhone: typeof data.senderPhone === "string" ? data.senderPhone : "",
+    channelId: typeof data.channelId === "string" ? data.channelId : "",
+    templateId: typeof data.templateId === "string" ? data.templateId : "",
+    templateName: typeof data.templateName === "string" ? data.templateName : "",
+    templateContent: typeof data.templateContent === "string" ? data.templateContent : "",
+    templateVariables: Array.isArray(data.templateVariables)
+      ? data.templateVariables.filter((value): value is string => typeof value === "string")
+      : [],
+    automationEvent: typeof data.automationEvent === "string" ? data.automationEvent : "disabled",
+    variableMapping: data.variableMapping && typeof data.variableMapping === "object"
+      ? data.variableMapping as Record<string, string>
+      : {},
+    balance: typeof data.balance === "number" ? data.balance : null,
+    connectedAt: data.connectedAt instanceof Timestamp ? data.connectedAt.toDate().toISOString() : null,
+  };
+};
+
+type KakaoAutomationEvent = "disabled" | "customer_data_submitted" | "sales_paid" | "donation_paid";
+
+const kakaoAutomationFields: Record<Exclude<KakaoAutomationEvent, "disabled">, Set<string>> = {
+  customer_data_submitted: new Set(["name", "phone", "email"]),
+  sales_paid: new Set(["orderNumber", "productName", "amount", "buyerName", "phone", "targetUsername"]),
+  donation_paid: new Set(["orderNumber", "amount", "nickname", "phone", "targetUsername"]),
+};
+
+const kakaoAutomationEvent = (value: unknown): KakaoAutomationEvent => {
+  if (value === "customer_data_submitted" || value === "sales_paid" || value === "donation_paid") return value;
+  return "disabled";
+};
+
+const kakaoVariableMapping = (
+  names: string[],
+  event: KakaoAutomationEvent,
+  value: unknown,
+): Record<string, string> => {
+  if (event === "disabled") return {};
+  const source = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const allowedFields = kakaoAutomationFields[event];
+  return Object.fromEntries(names.map((name) => {
+    const field = typeof source[name] === "string" ? source[name].trim() : "";
+    if (!allowedFields.has(field)) {
+      throw new HttpsError("invalid-argument", `${name} 변수에 사용할 자동 입력값을 선택해주세요.`);
+    }
+    return [name, field];
+  }));
+};
+
+const kakaoConnectionError = (error: unknown): HttpsError => {
+  if (error instanceof SolapiApiError) {
+    if (error.status === 401 || error.status === 403) {
+      return new HttpsError("permission-denied", "SOLAPI API Key와 API Secret을 확인해주세요.");
+    }
+    return new HttpsError("failed-precondition", `SOLAPI 확인 실패: ${error.message}`);
+  }
+  return new HttpsError("internal", "SOLAPI 연결 상태를 확인하지 못했습니다.");
+};
+
+export const getKakaoAlimtalkConnectionStatus = onCall(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20},
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId} = await requireProfile(request.auth.uid, request.data?.profileId);
+    const snapshot = await db.collection("kakaoAlimtalkConnections").doc(profileConnectionId(request.auth.uid, profileId)).get();
+    return kakaoConnectionStatus(snapshot.data());
+  },
+);
+
+export const connectKakaoAlimtalk = onCall(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    secrets: [metaTokenEncryptionKey],
+  },
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId} = await requireProfile(request.auth.uid, request.data?.profileId);
+    const apiKey = cleanString(request.data?.apiKey, 200);
+    const apiSecret = cleanString(request.data?.apiSecret, 300);
+    const senderPhone = normalizeSolapiPhone(request.data?.senderPhone);
+    const channelId = cleanString(request.data?.channelId, 100);
+    const templateId = cleanString(request.data?.templateId, 100);
+    if (apiKey.length < 4 || apiSecret.length < 8 || !senderPhone
+      || !isSolapiResourceId(channelId) || !isSolapiResourceId(templateId)) {
+      throw new HttpsError("invalid-argument", "SOLAPI 키, 발신번호, 채널 ID와 템플릿 ID를 확인해주세요.");
+    }
+    const credentials = {apiKey, apiSecret};
+    try {
+      const [balanceResult, templateResult] = await Promise.all([
+        solapiRequest<Record<string, unknown>>(credentials, "/cash/v1/balance"),
+        solapiRequest<unknown>(
+          credentials,
+          `/kakao/v2/templates/?templateId=${encodeURIComponent(templateId)}&channelId=${encodeURIComponent(channelId)}&status=APPROVED&isMine=true&limit=20`,
+        ),
+      ]);
+      const template = parseApprovedSolapiTemplate(templateResult, channelId, templateId);
+      if (!template) {
+        throw new HttpsError(
+          "failed-precondition",
+          "해당 채널에서 승인 완료된 알림톡 템플릿을 찾지 못했습니다.",
+        );
+      }
+      const balance = typeof balanceResult.balance === "number" ? balanceResult.balance : null;
+      const connectionRef = db.collection("kakaoAlimtalkConnections").doc(profileConnectionId(request.auth.uid, profileId));
+      const existing = await connectionRef.get();
+      await connectionRef.set({
+        uid: request.auth.uid,
+        profileId,
+        provider: "solapi",
+        apiKey,
+        apiSecret: encryptSecret(apiSecret, metaTokenEncryptionKey.value()),
+        senderPhone,
+        channelId,
+        templateId,
+        templateName: template.name,
+        templateContent: template.content,
+        templateVariables: template.variables,
+        automationEvent: "disabled",
+        variableMapping: {},
+        balance,
+        status: "connected",
+        connectedAt: existing.data()?.connectedAt || FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      return kakaoConnectionStatus({
+        apiKey,
+        senderPhone,
+        channelId,
+        templateId,
+        templateName: template.name,
+        templateContent: template.content,
+        templateVariables: template.variables,
+        automationEvent: "disabled",
+        variableMapping: {},
+        balance,
+        status: "connected",
+      });
+    } catch (error) {
+      if (error instanceof HttpsError) throw error;
+      throw kakaoConnectionError(error);
+    }
+  },
+);
+
+export const saveKakaoAlimtalkAutomation = onCall(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20},
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId} = await requireProfile(request.auth.uid, request.data?.profileId);
+    const connectionRef = db.collection("kakaoAlimtalkConnections").doc(profileConnectionId(request.auth.uid, profileId));
+    const snapshot = await connectionRef.get();
+    const connection = snapshot.data();
+    if (!snapshot.exists || connection?.status !== "connected") {
+      throw new HttpsError("failed-precondition", "카카오 알림톡을 먼저 연결해주세요.");
+    }
+    const event = kakaoAutomationEvent(request.data?.automationEvent);
+    const variableNames = Array.isArray(connection.templateVariables)
+      ? connection.templateVariables.filter((value): value is string => typeof value === "string")
+      : [];
+    const variableMapping = kakaoVariableMapping(variableNames, event, request.data?.variableMapping);
+    await connectionRef.update({
+      automationEvent: event,
+      variableMapping,
+      automationUpdatedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return {saved: true, automationEvent: event, variableMapping};
+  },
+);
+
+export const sendKakaoAlimtalkTest = onCall(
+  {
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    secrets: [metaTokenEncryptionKey],
+  },
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId} = await requireProfile(request.auth.uid, request.data?.profileId);
+    const recipientPhone = normalizeSolapiPhone(request.data?.recipientPhone);
+    if (!recipientPhone) throw new HttpsError("invalid-argument", "테스트 수신번호를 확인해주세요.");
+    const rateLimit = await enforcePublicRateLimit({
+      scope: "kakao-alimtalk-test",
+      subject: request.auth.uid,
+      maxRequests: 5,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (!rateLimit.allowed) {
+      throw new HttpsError("resource-exhausted", "테스트 발송은 10분에 5번까지 가능합니다.");
+    }
+    const snapshot = await db.collection("kakaoAlimtalkConnections").doc(profileConnectionId(request.auth.uid, profileId)).get();
+    const connection = snapshot.data();
+    if (!snapshot.exists || connection?.status !== "connected") {
+      throw new HttpsError("failed-precondition", "카카오 알림톡을 먼저 연결해주세요.");
+    }
+    const credentials = {
+      apiKey: cleanString(connection.apiKey, 200),
+      apiSecret: decryptSecret(connection.apiSecret as EncryptedSecret, metaTokenEncryptionKey.value()),
+    };
+    const variableNames = Array.isArray(connection.templateVariables)
+      ? connection.templateVariables.filter((value): value is string => typeof value === "string")
+      : [];
+    const variables = solapiTemplateVariables(variableNames, request.data?.variables);
+    const missingVariable = Object.entries(variables).find(([, value]) => !value)?.[0];
+    if (missingVariable) {
+      throw new HttpsError("invalid-argument", `${missingVariable} 치환값을 입력해주세요.`);
+    }
+    try {
+      const result = await solapiRequest<Record<string, unknown>>(
+        credentials,
+        "/messages/v4/send-many/detail",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            messages: [{
+              to: recipientPhone,
+              from: connection.senderPhone,
+              type: "ATA",
+              kakaoOptions: {
+                pfId: connection.channelId,
+                templateId: connection.templateId,
+                variables,
+                disableSms: true,
+              },
+            }],
+            strict: true,
+            allowDuplicates: false,
+            showMessageList: true,
+          }),
+        },
+      );
+      const groupInfo = result.groupInfo && typeof result.groupInfo === "object"
+        ? result.groupInfo as Record<string, unknown>
+        : {};
+      const groupId = typeof groupInfo.groupId === "string" ? groupInfo.groupId : "";
+      await db.collection("kakaoAlimtalkDeliveries").add({
+        uid: request.auth.uid,
+        profileId,
+        kind: "test",
+        recipientPhoneLast4: recipientPhone.slice(-4),
+        channelId: connection.channelId,
+        templateId: connection.templateId,
+        providerGroupId: groupId,
+        status: "accepted",
+        createdAt: FieldValue.serverTimestamp(),
+        expiresAt: Timestamp.fromMillis(Date.now() + 90 * 24 * 60 * 60 * 1000),
+      });
+      return {sent: true, groupId};
+    } catch (error) {
+      throw kakaoConnectionError(error);
+    }
+  },
+);
+
+export const disconnectKakaoAlimtalk = onCall(
+  {region: "asia-northeast3", memory: "256MiB", timeoutSeconds: 20},
+  async (request) => {
+    if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+    const {profileId} = await requireProfile(request.auth.uid, request.data?.profileId);
+    await db.collection("kakaoAlimtalkConnections").doc(profileConnectionId(request.auth.uid, profileId)).set({
+      uid: request.auth.uid,
+      profileId,
+      status: "disconnected",
+      apiSecret: FieldValue.delete(),
+      disconnectedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+    return {disconnected: true};
+  },
+);
+
+const dispatchKakaoAutomation = async ({
+  uid,
+  profileId,
+  event,
+  sourceId,
+  recipientPhone: rawRecipientPhone,
+  sourceValues,
+}: {
+  uid: string;
+  profileId: string;
+  event: Exclude<KakaoAutomationEvent, "disabled">;
+  sourceId: string;
+  recipientPhone: unknown;
+  sourceValues: Record<string, unknown>;
+}) => {
+  const recipientPhone = normalizeSolapiPhone(rawRecipientPhone);
+  if (!recipientPhone) return;
+  const owner = await db.collection("users").doc(uid).get();
+  if (!ownsProfile(owner.data(), profileId)) return;
+  const connectionSnapshot = await db.collection("kakaoAlimtalkConnections").doc(profileConnectionId(uid, profileId)).get();
+  const connection = connectionSnapshot.data();
+  if (!connectionSnapshot.exists || connection?.status !== "connected" || connection.automationEvent !== event) return;
+
+  const deliveryId = createHash("sha256").update(`${uid}:${profileId}:${event}:${sourceId}`).digest("hex");
+  const deliveryRef = db.collection("kakaoAlimtalkDeliveries").doc(deliveryId);
+  try {
+    await deliveryRef.create({
+      uid,
+      profileId,
+      kind: "automatic",
+      event,
+      sourceId: cleanString(sourceId, 160),
+      recipientPhoneLast4: recipientPhone.slice(-4),
+      channelId: connection.channelId,
+      templateId: connection.templateId,
+      status: "processing",
+      createdAt: FieldValue.serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + 90 * 24 * 60 * 60 * 1000),
+    });
+  } catch {
+    // A Firestore event may be delivered more than once. The stable delivery
+    // document is the idempotency boundary and prevents duplicate customer messages.
+    return;
+  }
+
+  const variableNames = Array.isArray(connection.templateVariables)
+    ? connection.templateVariables.filter((value): value is string => typeof value === "string")
+    : [];
+  const variableMapping = connection.variableMapping && typeof connection.variableMapping === "object"
+    ? connection.variableMapping as Record<string, unknown>
+    : {};
+  const rawVariables = Object.fromEntries(variableNames.map((name) => {
+    const field = typeof variableMapping[name] === "string" ? variableMapping[name] : "";
+    const raw = sourceValues[field];
+    const value = typeof raw === "number" && Number.isFinite(raw)
+      ? raw.toLocaleString("ko-KR")
+      : cleanString(raw, 500);
+    return [name, value];
+  }));
+  const missingVariable = Object.entries(rawVariables).find(([, value]) => !value)?.[0];
+  if (missingVariable) {
+    await deliveryRef.update({
+      status: "skipped_missing_variable",
+      errorCode: "MISSING_TEMPLATE_VARIABLE",
+      failedVariable: missingVariable,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return;
+  }
+
+  try {
+    const credentials = {
+      apiKey: cleanString(connection.apiKey, 200),
+      apiSecret: decryptSecret(connection.apiSecret as EncryptedSecret, metaTokenEncryptionKey.value()),
+    };
+    const result = await solapiRequest<Record<string, unknown>>(
+      credentials,
+      "/messages/v4/send-many/detail",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          messages: [{
+            to: recipientPhone,
+            from: connection.senderPhone,
+            type: "ATA",
+            kakaoOptions: {
+              pfId: connection.channelId,
+              templateId: connection.templateId,
+              variables: solapiTemplateVariables(variableNames, rawVariables),
+              disableSms: true,
+            },
+          }],
+          strict: true,
+          allowDuplicates: false,
+          showMessageList: true,
+        }),
+      },
+    );
+    const groupInfo = result.groupInfo && typeof result.groupInfo === "object"
+      ? result.groupInfo as Record<string, unknown>
+      : {};
+    await deliveryRef.update({
+      status: "accepted",
+      providerGroupId: typeof groupInfo.groupId === "string" ? groupInfo.groupId : "",
+      acceptedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  } catch (error) {
+    await deliveryRef.update({
+      status: "failed",
+      errorCode: error instanceof SolapiApiError ? cleanString(error.code, 80) : "SOLAPI_SEND_FAILED",
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    logger.error("Kakao Alimtalk automation delivery failed", {
+      uid,
+      event,
+      sourceId,
+      error: error instanceof Error ? error.name : "unknown",
+    });
+  }
+};
+
+export const processKakaoCustomerDataSubmitted = onDocumentCreated(
+  {
+    document: "users/{ownerUid}/collected_customer_data/{entryId}",
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    secrets: [metaTokenEncryptionKey],
+  },
+  async (event) => {
+    const data = event.data?.data();
+    if (!data) return;
+    await dispatchKakaoAutomation({
+      uid: event.params.ownerUid,
+      profileId: "primary",
+      event: "customer_data_submitted",
+      sourceId: event.params.entryId,
+      recipientPhone: data.phone,
+      sourceValues: {name: data.name, phone: data.phone, email: data.email},
+    });
+  },
+);
+
+export const processKakaoProfileCustomerDataSubmitted = onDocumentCreated(
+  {
+    document: "users/{ownerUid}/profileData/{profileId}/collected_customer_data/{entryId}",
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    secrets: [metaTokenEncryptionKey],
+  },
+  async (event) => {
+    const data = event.data?.data();
+    if (!data) return;
+    await dispatchKakaoAutomation({
+      uid: event.params.ownerUid,
+      profileId: event.params.profileId,
+      event: "customer_data_submitted",
+      sourceId: event.params.entryId,
+      recipientPhone: data.phone,
+      sourceValues: {name: data.name, phone: data.phone, email: data.email},
+    });
+  },
+);
+
+export const processKakaoPaidOrder = onDocumentUpdated(
+  {
+    document: "tossPaymentOrders/{orderNumber}",
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 30,
+    secrets: [metaTokenEncryptionKey],
+  },
+  async (event) => {
+    const before = event.data?.before.data();
+    const after = event.data?.after.data();
+    if (!after || before?.status === "PAID" || after.status !== "PAID") return;
+    const uid = cleanString(after.ownerUid, 128);
+    if (!uid) return;
+    const automationEvent = after.kind === "donation" ? "donation_paid" : after.kind === "sales" ? "sales_paid" : null;
+    if (!automationEvent) return;
+    const {profileId} = await publicProfileScope(uid, after.targetUsername);
+    await dispatchKakaoAutomation({
+      uid,
+      profileId,
+      event: automationEvent,
+      sourceId: event.params.orderNumber,
+      recipientPhone: after.buyerContact,
+      sourceValues: {
+        orderNumber: event.params.orderNumber,
+        productName: after.productName,
+        amount: after.amount,
+        buyerName: after.buyerName || after.depositorName || after.nickname,
+        nickname: after.nickname,
+        phone: after.buyerContact,
+        targetUsername: after.targetUsername,
+      },
+    });
   },
 );
 
@@ -4564,21 +7428,98 @@ export const refreshInstagramAccessTokens = onSchedule(
   },
 );
 
+type InstagramFollowerStatus = "follower" | "not_follower" | "unverified";
+
+const defaultFollowerPromptMessage =
+  "요청하신 자료는 팔로워분께 보내드리고 있어요. 계정을 팔로우한 뒤 아래 버튼을 눌러주세요!";
+const defaultFollowerCheckButtonLabel = "팔로우했어요 · 자료 받기";
+const defaultFollowerRetryMessage =
+  "아직 팔로우가 확인되지 않았어요. 팔로우한 뒤 아래 버튼을 다시 눌러주세요!";
+
+async function instagramFollowerStatus(
+  senderId: string,
+  token: string,
+  ruleId: string,
+): Promise<InstagramFollowerStatus> {
+  try {
+    const profileUrl = new URL(
+      `https://graph.instagram.com/${instagramGraphVersion}/${encodeURIComponent(senderId)}`,
+    );
+    profileUrl.searchParams.set("fields", "is_user_follow_business");
+    const profile = await metaFetch(profileUrl.toString(), {
+      headers: {Authorization: `Bearer ${token}`},
+    });
+    if (isConfirmedInstagramFollower(profile)) return "follower";
+    return (profile as Record<string, unknown>).is_user_follow_business === false
+      ? "not_follower"
+      : "unverified";
+  } catch (error) {
+    logger.warn("Instagram automation follower check failed", {ruleId, error});
+    return "unverified";
+  }
+}
+
+function instagramRuleContentMessage(rule: InstagramAutomationRule): Record<string, unknown> {
+  return rule.buttons?.length ? {
+    attachment: {
+      type: "template",
+      payload: {
+        template_type: "generic",
+        elements: [{
+          title: buildInstagramTemplateText(rule.responseMessage),
+          buttons: rule.buttons.map((button) => ({
+            type: "web_url",
+            url: button.url,
+            title: button.label,
+          })),
+        }],
+      },
+    },
+  } : {text: buildReplyText(rule)};
+}
+
+function instagramFollowerGateMessage(
+  rule: InstagramAutomationRule,
+  retry: boolean,
+): Record<string, unknown> {
+  return {
+    text: retry
+      ? rule.followerRetryMessage || defaultFollowerRetryMessage
+      : rule.followerPromptMessage || defaultFollowerPromptMessage,
+    quick_replies: [{
+      content_type: "text",
+      title: rule.followerCheckButtonLabel || defaultFollowerCheckButtonLabel,
+      payload: followerGateQuickReplyPayload(rule.id),
+    }],
+  };
+}
+
 async function processInboundEvent(
   inboundEvent: InstagramInboundEvent,
 ): Promise<"sent" | "skipped"> {
+  const requestedFollowerGateRuleId = inboundEvent.kind === "quick_reply"
+    ? followerGateRuleId(inboundEvent.payload)
+    : "";
+  // Ordinary inbound DMs must never feed comment rules back into themselves.
+  // The only message event handled here is our own typed follower-check quick
+  // reply, which is routed by its opaque payload instead of message text.
+  if (inboundEvent.kind !== "comment" && !requestedFollowerGateRuleId) {
+    logger.info("Instagram automation skipped", {
+      reason: "message_event_not_supported",
+      kind: inboundEvent.kind,
+    });
+    return "skipped";
+  }
   // Deliveries identify the account by its Instagram-scoped id, but connections
   // made before that id was stored only have the app-scoped one. Try the
   // delivery id first and fall back, so old connections keep working without a
   // reconnect and new ones match on the first query.
   let connections = await db.collection("instagramConnections")
     .where("instagramWebhookUserId", "==", inboundEvent.recipientId)
-    .limit(1)
     .get();
   if (connections.empty) {
     connections = await db.collection("instagramConnections")
       .where("instagramUserId", "==", inboundEvent.recipientId)
-      .limit(1)
       .get();
   }
   if (connections.empty) {
@@ -4593,31 +7534,64 @@ async function processInboundEvent(
     return "skipped";
   }
 
-  const connectionRef = connections.docs[0].ref;
-  let connection = connections.docs[0].data() as InstagramConnection;
-  if (connection.status !== "connected") {
+  const connectionIndex = latestConnectedInstagramConnectionIndex(
+    connections.docs.map((document) => document.data()),
+  );
+  if (connectionIndex < 0) {
     logger.info("Instagram automation skipped", {reason: "connection_inactive"});
     return "skipped";
   }
-  // Meta provides self-comment webhooks specifically for previewing and
-  // testing automations. Allow those comment events while still ignoring
-  // self-authored direct messages to prevent message loops.
-  if (inboundEvent.kind === "message" && connection.instagramUserId === inboundEvent.senderId) {
-    logger.info("Instagram automation skipped", {reason: "self_message"});
+  const connectionRef = connections.docs[connectionIndex].ref;
+  let connection = connections.docs[connectionIndex].data() as InstagramConnection;
+  if (connections.size > 1) {
+    logger.warn("Instagram automation resolved duplicate connections", {
+      instagramUserId: connection.instagramUserId,
+      connectionCount: connections.size,
+    });
+  }
+  const owner = await db.collection("users").doc(connection.uid).get();
+  if (!ownsInstagramProfile(owner.data(), connection.profileId || "primary")) {
+    logger.info("Instagram automation skipped", {reason: "profile_not_found"});
+    return "skipped";
+  }
+  // Never process content authored by the connected business account. Meta
+  // delivers our public comment replies back through the comments webhook;
+  // allowing those events makes wildcard rules recursively send DMs/replies.
+  const businessAccountIds = new Set([
+    connection.instagramUserId,
+    connection.instagramWebhookUserId,
+    inboundEvent.recipientId,
+  ].filter((value): value is string => typeof value === "string" && value.length > 0));
+  if (businessAccountIds.has(inboundEvent.senderId)) {
+    logger.info("Instagram automation skipped", {
+      reason: "self_authored_event",
+      kind: inboundEvent.kind,
+    });
     return "skipped";
   }
   const {plan, entitlements} = await instagramEntitlementsForUid(connection.uid);
-  connection = await bindPendingNextPostRules(connectionRef, connection, inboundEvent);
+  if (inboundEvent.kind === "comment") {
+    connection = await bindPendingNextPostRules(connectionRef, connection, inboundEvent);
+  }
   const storedRules = normalizeStoredRules(connection.rules);
-  const rule = matchingRule(
-    entitlements.maxInstagramRules === null ? storedRules : storedRules.slice(0, entitlements.maxInstagramRules),
-    inboundEvent.text,
-    inboundEvent.mediaId,
-    inboundEvent.kind,
-  );
+  const entitledRules = entitlements.maxInstagramRules === null
+    ? storedRules
+    : storedRules.slice(0, entitlements.maxInstagramRules);
+  const rule = inboundEvent.kind === "comment"
+    ? matchingRule(
+      entitledRules,
+      inboundEvent.text,
+      inboundEvent.mediaId,
+      inboundEvent.kind,
+    )
+    : entitledRules.find((candidate) =>
+      candidate.id === requestedFollowerGateRuleId &&
+      candidate.isActive &&
+      candidate.requireFollower === true,
+    );
   if (!rule) {
     logger.info("Instagram automation skipped", {
-      reason: "no_matching_rule",
+      reason: inboundEvent.kind === "comment" ? "no_matching_rule" : "follower_gate_rule_not_found",
       kind: inboundEvent.kind,
       mediaId: inboundEvent.mediaId || "",
     });
@@ -4630,6 +7604,7 @@ async function processInboundEvent(
   try {
     await logRef.create({
       uid: connection.uid,
+      profileId: connection.profileId || "primary",
       instagramUserId: connection.instagramUserId,
       sourceId: inboundEvent.sourceId,
       sourceKind: inboundEvent.kind,
@@ -4646,9 +7621,29 @@ async function processInboundEvent(
     throw error;
   }
 
+  let token = "";
+  try {
+    token = decryptSecret(connection.accessToken, metaTokenEncryptionKey.value());
+  } catch (error) {
+    await logRef.update({
+      status: "failed",
+      failedAt: FieldValue.serverTimestamp(),
+      error: error instanceof Error ? error.message.slice(0, 500) : "Token decryption failed",
+    });
+    throw error;
+  }
+
+  const followerStatus = rule.requireFollower
+    ? await instagramFollowerStatus(inboundEvent.senderId, token, rule.id)
+    : undefined;
+  const deliveryVariant = !rule.requireFollower || followerStatus === "follower"
+    ? "content"
+    : inboundEvent.kind === "quick_reply" ? "follower_retry" : "follower_prompt";
+
   const reserved = await reserveInstagramDelivery(
     connection.uid,
     entitlements.maxInstagramDeliveriesPerMonth,
+    connection.profileId || "primary",
   );
   if (!reserved) {
     await logRef.update({
@@ -4665,26 +7660,12 @@ async function processInboundEvent(
   }
 
   try {
-    const token = decryptSecret(connection.accessToken, metaTokenEncryptionKey.value());
     const recipient = inboundEvent.kind === "comment"
       ? {comment_id: inboundEvent.commentId}
       : {id: inboundEvent.senderId};
-    const message = rule.buttons?.length ? {
-      attachment: {
-        type: "template",
-        payload: {
-          template_type: "generic",
-          elements: [{
-            title: rule.responseMessage,
-            buttons: rule.buttons.map((button) => ({
-              type: "web_url",
-              url: button.url,
-              title: button.label,
-            })),
-          }],
-        },
-      },
-    } : {text: buildReplyText(rule)};
+    const message = deliveryVariant === "content"
+      ? instagramRuleContentMessage(rule)
+      : instagramFollowerGateMessage(rule, deliveryVariant === "follower_retry");
     const result = await metaFetch(
       `https://graph.instagram.com/${instagramGraphVersion}/${encodeURIComponent(connection.instagramUserId)}/messages`,
       {
@@ -4721,6 +7702,8 @@ async function processInboundEvent(
       sentAt: FieldValue.serverTimestamp(),
       metaMessageId: stringField(result, "message_id"),
       commentReplySent,
+      deliveryVariant,
+      ...(followerStatus ? {followerStatus} : {}),
     });
     return "sent";
   } catch (error) {
@@ -4853,79 +7836,28 @@ const assertSignupEmail = (email: string) => {
   }
 };
 
-const assertInviteAvailable = async (code: string) => {
-  if (!code || code.length > 40) {
-    throw new HttpsError("invalid-argument", "초대코드를 확인해주세요.");
-  }
-  const inviteSnapshot = await db.collection("betaInviteCodes").doc(inviteCodeId(code)).get();
-  const invite = inviteSnapshot.data();
-  if (!inviteSnapshot.exists || invite?.status !== "active") {
-    throw new HttpsError("permission-denied", "유효하지 않거나 사용 중지된 초대코드입니다.");
-  }
-  const expiresAt = invite.expiresAt as Timestamp | null | undefined;
-  if (expiresAt && expiresAt.toMillis() <= Date.now()) {
-    throw new HttpsError("permission-denied", "만료된 초대코드입니다.");
-  }
-  const maxUses = typeof invite.maxUses === "number" ? invite.maxUses : 1;
-  const useCount = typeof invite.useCount === "number" ? invite.useCount : 0;
-  if (useCount >= maxUses) {
-    throw new HttpsError("resource-exhausted", "사용 가능한 인원을 모두 채운 초대코드입니다.");
-  }
-};
-
-const redeemInviteForEmailAccount = async (uid: string, email: string, code: string) => {
-  const memberRef = db.collection("betaMembers").doc(uid);
-  const userRef = db.collection("users").doc(uid);
-  const inviteRef = db.collection("betaInviteCodes").doc(inviteCodeId(code));
+export const initializePublicSignup = onCall(betaCallableOptions, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+  const userRef = db.collection("users").doc(request.auth.uid);
   await db.runTransaction(async (transaction) => {
-    const inviteSnapshot = await transaction.get(inviteRef);
-    const invite = inviteSnapshot.data();
-    if (!inviteSnapshot.exists || invite?.status !== "active") {
-      throw new HttpsError("permission-denied", "유효하지 않거나 사용 중지된 초대코드입니다.");
-    }
-    const expiresAt = invite.expiresAt as Timestamp | null | undefined;
-    if (expiresAt && expiresAt.toMillis() <= Date.now()) {
-      throw new HttpsError("permission-denied", "만료된 초대코드입니다.");
-    }
-    const maxUses = typeof invite.maxUses === "number" ? invite.maxUses : 1;
-    const useCount = typeof invite.useCount === "number" ? invite.useCount : 0;
-    if (useCount >= maxUses) {
-      throw new HttpsError("resource-exhausted", "사용 가능한 인원을 모두 채운 초대코드입니다.");
-    }
-
-    transaction.update(inviteRef, {
-      useCount: FieldValue.increment(1),
-      lastUsedAt: FieldValue.serverTimestamp(),
+    const existing = await transaction.get(userRef);
+    if (existing.exists) return;
+    transaction.create(userRef, {
+      membershipPlan: "basic",
+      membershipPeriodEndsAt: null,
+      accountCreatedAt: FieldValue.serverTimestamp(),
+      membershipUpdatedAt: FieldValue.serverTimestamp(),
     });
-    transaction.set(memberRef, {
-      uid,
-      email,
-      displayName: null,
-      photoURL: null,
-      inviteCodeId: inviteRef.id,
-      inviteLabel: typeof invite.label === "string" ? invite.label : "",
-      status: "active",
-      source: "invite",
-      joinedAt: FieldValue.serverTimestamp(),
-    }, {merge: true});
-    transaction.set(userRef, {
-      ...betaLifetimePremiumData(),
-      membershipPeriodStartedAt: FieldValue.serverTimestamp(),
-    }, {merge: true});
   });
-  await syncProfilePlanVisibility(uid, "premium").catch((error) => {
-    logger.warn("Unable to sync profile plan after email signup", {uid, error});
-  });
-};
+  return {initialized: true};
+});
 
 export const requestEmailSignupCode = onCall({
   ...betaCallableOptions,
   secrets: [resendApiKey],
 }, async (request) => {
   const email = normalizeSignupEmail(request.data?.email);
-  const code = normalizeInviteCode(request.data?.inviteCode);
   assertSignupEmail(email);
-  await assertInviteAvailable(code);
 
   try {
     const rateLimit = await enforcePublicRateLimit({
@@ -4969,7 +7901,6 @@ export const requestEmailSignupCode = onCall({
     }
     transaction.set(codeRef, {
       email,
-      inviteCode: code,
       salt,
       codeHash: hashSignupCode(salt, verificationCode),
       attempts: 0,
@@ -5008,7 +7939,6 @@ export const requestEmailSignupCode = onCall({
 export const completeEmailSignup = onCall(betaCallableOptions, async (request) => {
   const email = normalizeSignupEmail(request.data?.email);
   const password = String(request.data?.password || "");
-  const inviteCode = normalizeInviteCode(request.data?.inviteCode);
   const verificationCode = String(request.data?.verificationCode || "").trim();
   assertSignupEmail(email);
   if (password.length < 8 || password.length > 128) {
@@ -5023,7 +7953,6 @@ export const completeEmailSignup = onCall(betaCallableOptions, async (request) =
     const codeSnapshot = await transaction.get(codeRef);
     const pending = codeSnapshot.data();
     if (!codeSnapshot.exists || !pending) return {accepted: false, reason: "missing"};
-    if (pending.inviteCode !== inviteCode) return {accepted: false, reason: "invite"};
     const expiresAt = pending.expiresAt as Timestamp | undefined;
     if (!expiresAt || expiresAt.toMillis() <= Date.now()) return {accepted: false, reason: "expired"};
     const attempts = typeof pending.attempts === "number" ? pending.attempts : 0;
@@ -5047,19 +7976,24 @@ export const completeEmailSignup = onCall(betaCallableOptions, async (request) =
   }
 
   let createdUid = "";
-  let inviteCommitted = false;
+  let accountInitialized = false;
   try {
     const userRecord = await getAuth().createUser({email, password, emailVerified: true});
     createdUid = userRecord.uid;
-    await redeemInviteForEmailAccount(createdUid, email, inviteCode);
-    inviteCommitted = true;
+    await db.collection("users").doc(createdUid).set({
+      membershipPlan: "basic",
+      membershipPeriodEndsAt: null,
+      accountCreatedAt: FieldValue.serverTimestamp(),
+      membershipUpdatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+    accountInitialized = true;
     await codeRef.delete().catch((error) => {
       logger.warn("Unable to delete consumed email signup code", {email, error});
     });
     return {created: true};
   } catch (error: unknown) {
-    if (createdUid && !inviteCommitted) await getAuth().deleteUser(createdUid).catch(() => undefined);
-    if (!inviteCommitted) await codeRef.set({status: "pending"}, {merge: true}).catch(() => undefined);
+    if (createdUid && !accountInitialized) await getAuth().deleteUser(createdUid).catch(() => undefined);
+    if (!accountInitialized) await codeRef.set({status: "pending"}, {merge: true}).catch(() => undefined);
     const errorCode = typeof error === "object" && error && "code" in error
       ? String((error as {code?: unknown}).code || "")
       : "";
@@ -5328,6 +8262,8 @@ export const getSiteAdminDashboard = onCall(betaCallableOptions, async (request)
       membershipBillingCycle: typeof user?.membershipBillingCycle === "string" ? user.membershipBillingCycle : "",
       membershipPeriodStartedAt: timestampText(user?.membershipPeriodStartedAt),
       membershipPeriodEndsAt: timestampText(user?.membershipPeriodEndsAt),
+      membershipSubscriptionStatus: typeof user?.membershipSubscriptionStatus === "string" ? user.membershipSubscriptionStatus : "",
+      membershipNextBillingAt: timestampText(user?.membershipNextBillingAt),
       membershipGrant: typeof user?.membershipGrant === "string" ? user.membershipGrant : null,
       membershipPaymentProvider: typeof user?.membershipPaymentProvider === "string" ? user.membershipPaymentProvider : "",
       membershipPaymentCount: membershipPayments.count,
@@ -5507,6 +8443,91 @@ export const setOwnAdminMembershipPlan = onCall(betaCallableOptions, async (requ
     periodEndsAt: periodEndsAt?.toDate().toISOString() || null,
   };
 });
+
+export const startMembershipTrial = onCall(betaCallableOptions, async (request) => {
+  if (!request.auth) throw new HttpsError("unauthenticated", "로그인이 필요합니다.");
+  const uid = request.auth.uid;
+  const userRef = db.collection("users").doc(uid);
+  const subscriptionRef = db.collection("membershipSubscriptions").doc(uid);
+  const now = new Date();
+  const periodEndsAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+  await db.runTransaction(async (transaction) => {
+    const [userSnapshot, subscriptionSnapshot] = await Promise.all([
+      transaction.get(userRef),
+      transaction.get(subscriptionRef),
+    ]);
+    const userData = userSnapshot.data();
+    const subscriptionData = subscriptionSnapshot.data();
+    if (!userSnapshot.exists) throw new HttpsError("failed-precondition", "회원 정보를 확인할 수 없습니다.");
+    if (userData?.membershipTrialStartedAt || userData?.membershipTrialUsedAt) {
+      throw new HttpsError("already-exists", "7일 무료 체험은 계정당 한 번만 이용할 수 있습니다.");
+    }
+    if (isBetaLifetimePremium(userData)
+      || ["active", "cancel_at_period_end", "past_due"].includes(subscriptionData?.status)) {
+      throw new HttpsError("failed-precondition", "이미 유료 또는 평생 이용 혜택이 적용된 계정입니다.");
+    }
+    transaction.set(userRef, {
+      membershipPlan: "premium",
+      membershipSubscriptionStatus: "trialing",
+      membershipBillingCycle: "trial",
+      membershipPeriodStartedAt: Timestamp.fromDate(now),
+      membershipPeriodEndsAt: Timestamp.fromDate(periodEndsAt),
+      membershipTrialStartedAt: Timestamp.fromDate(now),
+      membershipTrialEndsAt: Timestamp.fromDate(periodEndsAt),
+      membershipPaymentProvider: "trial",
+      membershipUpdatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+    transaction.set(subscriptionRef, {
+      ownerUid: uid,
+      planId: "premium",
+      planName: paidMembershipPlans.premium.name,
+      amount: 0,
+      billingCycle: "trial",
+      status: "trialing",
+      cancelAtPeriodEnd: false,
+      periodStartedAt: Timestamp.fromDate(now),
+      periodEndsAt: Timestamp.fromDate(periodEndsAt),
+      nextBillingAt: null,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, {merge: true});
+  });
+  await syncProfilePlanVisibility(uid, "premium");
+  return {planId: "premium", periodEndsAt: periodEndsAt.toISOString()};
+});
+
+export const expireMembershipTrials = onSchedule(
+  {
+    schedule: "every 60 minutes",
+    timeZone: "Asia/Seoul",
+    region: "asia-northeast3",
+    memory: "256MiB",
+    timeoutSeconds: 300,
+  },
+  async () => {
+    const expiredTrials = await db.collection("users")
+      .where("membershipTrialEndsAt", "<=", Timestamp.now())
+      .limit(200)
+      .get();
+    for (const trial of expiredTrials.docs) {
+      if (trial.data().membershipSubscriptionStatus !== "trialing") continue;
+      await trial.ref.set({
+        membershipPlan: "basic",
+        membershipSubscriptionStatus: "expired",
+        membershipTrialUsedAt: FieldValue.serverTimestamp(),
+        membershipExpiredAt: FieldValue.serverTimestamp(),
+        membershipUpdatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      await db.collection("membershipSubscriptions").doc(trial.id).set({
+        status: "expired",
+        cancelAtPeriodEnd: false,
+        nextBillingAt: null,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, {merge: true});
+      await syncProfilePlanVisibility(trial.id, "basic");
+    }
+  },
+);
 
 function normalizeKakaoReturnTo(value: string): string {
   const fallback = "https://linkzip.kr/auth/kakao/complete";
@@ -5757,7 +8778,26 @@ async function exchangeLongLivedToken(
   url.searchParams.set("grant_type", "ig_exchange_token");
   url.searchParams.set("client_secret", metaInstagramAppSecret.value());
   url.searchParams.set("access_token", accessToken);
-  const result = await metaFetch(url.toString());
+  let result: Record<string, unknown>;
+  try {
+    // Meta historically documented this exchange as GET, but Instagram Login
+    // now rejects GET for some professional accounts while accepting the same
+    // parameters as an application/x-www-form-urlencoded POST. Keep the
+    // documented path first and fall back only for that explicit method error.
+    result = await metaFetch(url.toString());
+  } catch (error) {
+    const message = error instanceof Error ? error.message.toLowerCase() : "";
+    if (!message.includes("unsupported request") || !message.includes("method type: get")) throw error;
+    const body = new URLSearchParams();
+    body.set("grant_type", "ig_exchange_token");
+    body.set("client_secret", metaInstagramAppSecret.value());
+    body.set("access_token", accessToken);
+    result = await metaFetch("https://graph.instagram.com/access_token", {
+      method: "POST",
+      headers: {"Content-Type": "application/x-www-form-urlencoded"},
+      body,
+    });
+  }
   const longToken = stringField(result, "access_token");
   if (!longToken) throw new Error("Instagram long-lived token exchange failed");
   return {
@@ -5774,22 +8814,26 @@ async function exchangeLongLivedToken(
  * real comment and message looked like it belonged to an unknown account.
  */
 async function fetchInstagramProfile(
-  userId: string,
+  fallbackUserId: string,
   accessToken: string,
 ): Promise<{
+  instagramUserId: string;
   webhookUserId: string;
   username: string;
   name: string;
   profilePictureUrl: string;
 }> {
-  const url = new URL(
-    `https://graph.instagram.com/${instagramGraphVersion}/${encodeURIComponent(userId)}`,
-  );
-  url.searchParams.set("fields", "user_id,username,name,profile_picture_url");
+  // Use the token-bound alias instead of trusting the id returned by the code
+  // exchange as a directly addressable Graph object. Some valid professional
+  // accounts receive an exchange id that Meta rejects on `/{id}`, while the
+  // same token succeeds through `/me`.
+  const url = new URL(`https://graph.instagram.com/${instagramGraphVersion}/me`);
+  url.searchParams.set("fields", "id,user_id,username,name,profile_picture_url");
   const result = await metaFetch(url.toString(), {
     headers: {Authorization: `Bearer ${accessToken}`},
   });
   return {
+    instagramUserId: stringField(result, "id") || fallbackUserId,
     webhookUserId: stringField(result, "user_id"),
     username: stringField(result, "username"),
     name: stringField(result, "name"),
@@ -5797,10 +8841,8 @@ async function fetchInstagramProfile(
   };
 }
 
-async function subscribeInstagramWebhooks(userId: string, accessToken: string): Promise<void> {
-  const url = new URL(
-    `https://graph.instagram.com/${instagramGraphVersion}/${encodeURIComponent(userId)}/subscribed_apps`,
-  );
+async function subscribeInstagramWebhooks(accessToken: string): Promise<void> {
+  const url = new URL(`https://graph.instagram.com/${instagramGraphVersion}/me/subscribed_apps`);
   url.searchParams.set(
     "subscribed_fields",
     "messages,messaging_postbacks,messaging_seen,comments,live_comments",
@@ -5871,9 +8913,11 @@ function redirectToInstagramResult(
   status: "connected" | "error",
   reason?: string,
   origin: string = INSTAGRAM_PRODUCTION_ORIGIN,
+  profileId?: string,
 ): void {
   const url = new URL(`${origin}/admin/marketing`);
   url.searchParams.set("instagram", status);
+  if (profileId) url.searchParams.set("profileId", profileId);
   if (reason) url.searchParams.set("reason", reason);
   response.redirect(303, url.toString());
 }

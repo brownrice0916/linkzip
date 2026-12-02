@@ -1,4 +1,4 @@
-import { signInWithCustomToken } from 'firebase/auth';
+import { signInWithCustomToken, type User } from 'firebase/auth';
 import { auth } from '../lib/firebase';
 
 const KAKAO_COMPLETE_PATH = '/auth/kakao/complete';
@@ -13,7 +13,7 @@ export function startKakaoLogin(): void {
   window.location.replace(`${authOrigin}/auth/kakao/start?returnTo=${encodeURIComponent(returnTo)}`);
 }
 
-export async function finishKakaoLogin(hash: string): Promise<void> {
+export async function finishKakaoLogin(hash: string): Promise<User> {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const token = params.get('custom_token');
   const error = params.get('error');
@@ -25,5 +25,6 @@ export async function finishKakaoLogin(hash: string): Promise<void> {
       : '카카오 로그인 정보를 확인하지 못했습니다. 다시 시도해주세요.');
   }
 
-  await signInWithCustomToken(auth, token);
+  const credential = await signInWithCustomToken(auth, token);
+  return credential.user;
 }

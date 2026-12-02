@@ -11,12 +11,22 @@ import {
   Trash2
 } from 'lucide-react';
 import clsx from 'clsx';
+import {
+  hasInstagramCommentReply,
+  resolveInstagramCommentReplies,
+} from '../../domain/instagramAutomation';
 
 interface Props {
   isOpen: boolean;
   onClose: () => void;
   editingRule?: DMAutomationRule | null;
 }
+
+const DEFAULT_FOLLOWER_PROMPT_MESSAGE =
+  '요청하신 자료는 팔로워분께 보내드리고 있어요. 계정을 팔로우한 뒤 아래 버튼을 눌러주세요!';
+const DEFAULT_FOLLOWER_CHECK_BUTTON_LABEL = '팔로우했어요 · 자료 받기';
+const DEFAULT_FOLLOWER_RETRY_MESSAGE =
+  '아직 팔로우가 확인되지 않았어요. 팔로우한 뒤 아래 버튼을 다시 눌러주세요!';
 
 // Mock Instagram Posts for Selection Grid (Step 1)
 const mockPosts = [
@@ -70,6 +80,10 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
   const [wantCommentReply, setWantCommentReply] = useState<'no' | 'yes'>('no');
   const [commentReplies, setCommentReplies] = useState<string[]>([]);
   const [newReplyInput, setNewReplyInput] = useState('');
+  const [requireFollower, setRequireFollower] = useState(false);
+  const [followerPromptMessage, setFollowerPromptMessage] = useState(DEFAULT_FOLLOWER_PROMPT_MESSAGE);
+  const [followerCheckButtonLabel, setFollowerCheckButtonLabel] = useState(DEFAULT_FOLLOWER_CHECK_BUTTON_LABEL);
+  const [followerRetryMessage, setFollowerRetryMessage] = useState(DEFAULT_FOLLOWER_RETRY_MESSAGE);
 
   const availableLinks = useMemo(() => {
     const result: Array<{id: string; title: string; url: string}> = [];
@@ -107,12 +121,16 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
     setWantCommentReply(savedReplies.length ? 'yes' : 'no');
     setCommentReplies(savedReplies);
     setNewReplyInput('');
+    setRequireFollower(editingRule?.requireFollower === true);
+    setFollowerPromptMessage(editingRule?.followerPromptMessage || DEFAULT_FOLLOWER_PROMPT_MESSAGE);
+    setFollowerCheckButtonLabel(editingRule?.followerCheckButtonLabel || DEFAULT_FOLLOWER_CHECK_BUTTON_LABEL);
+    setFollowerRetryMessage(editingRule?.followerRetryMessage || DEFAULT_FOLLOWER_RETRY_MESSAGE);
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     let active = true;
     setPostsLoading(true);
     setPostsError('');
-    void listInstagramMedia()
+    void listInstagramMedia(state.activeProfileId)
       .then((media) => { if (active) setPosts(media); })
       .catch((error) => {
         if (!active) return;
@@ -124,7 +142,7 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
       active = false;
       document.body.style.overflow = previousOverflow;
     };
-  }, [isOpen, editingRule]);
+  }, [isOpen, editingRule, state.activeProfileId]);
 
   if (!isOpen) return null;
 
@@ -205,6 +223,9 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
     const mainKeyword = keywordMode === 'all' ? '*' : keywords[0] || '';
     const mainButtonUrl = buttons[0]?.url?.trim() || '';
     const selectedPost = posts.find((post) => post.id === selectedPostId);
+    const resolvedCommentReplies = wantCommentReply === 'yes'
+      ? resolveInstagramCommentReplies(commentReplies, newReplyInput)
+      : [];
     if (buttonCount > 0 && !mainButtonUrl) {
       alert('버튼으로 연결할 주소를 입력해주세요.');
       setStep(4);
@@ -232,7 +253,13 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
         label: button.name.trim(),
         url: button.url.trim(),
       })),
-      commentReplies: wantCommentReply === 'yes' ? commentReplies : [],
+      commentReplies: resolvedCommentReplies,
+      ...(requireFollower ? {
+        requireFollower: true,
+        followerPromptMessage: followerPromptMessage.trim(),
+        followerCheckButtonLabel: followerCheckButtonLabel.trim(),
+        followerRetryMessage: followerRetryMessage.trim(),
+      } : {requireFollower: false}),
       isActive: editingRule?.isActive ?? true
     };
 
@@ -471,7 +498,7 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
                 </div>
 
                 <div className="bg-[#E5E7EB] p-4 rounded-2xl rounded-bl-xs text-xs font-semibold text-gray-900 shadow-2xs flex-1 space-y-2">
-                  <p>{message || '보낼 메시지를 입력하세요'}</p>
+                  <p className="whitespace-pre-wrap break-words">{message || '보낼 메시지를 입력하세요'}</p>
 
                   {/* Render Button Slots based on buttonCount */}
                   {buttonCount > 0 && (
@@ -548,7 +575,7 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
                 </div>
 
                 <div className="bg-[#E5E7EB] p-4 rounded-2xl rounded-bl-xs text-xs font-semibold text-gray-900 shadow-2xs flex-1 space-y-2">
-                  <p>{message || '하이융ㅋ'}</p>
+                  <p className="whitespace-pre-wrap break-words">{message || '하이융ㅋ'}</p>
 
                   <div className="space-y-1.5 pt-1">
                     {Array.from({ length: buttonCount }).map((_, idx) => (
@@ -648,6 +675,64 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
              ========================================================= */}
           {step === 5 && (
             <div className="space-y-6 pt-4 text-left">
+              <div className={clsx(
+                "rounded-2xl border p-4 transition",
+                requireFollower ? "border-emerald-400 bg-emerald-50" : "border-gray-200 bg-white",
+              )}>
+                <label className="flex cursor-pointer items-start gap-3">
+                  <input
+                    type="checkbox"
+                    checked={requireFollower}
+                    onChange={(event) => setRequireFollower(event.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>
+                    <span className="block text-xs font-extrabold text-gray-900">팔로워 확인 후 자료 보내기</span>
+                    <span className="mt-1 block text-[11px] font-medium leading-5 text-gray-500">
+                      팔로워면 위에서 설정한 자료를 바로 보내고, 비팔로워면 팔로우 요청과 확인 버튼을 보냅니다.
+                    </span>
+                  </span>
+                </label>
+
+                {requireFollower && (
+                  <div className="mt-4 space-y-3 border-t border-emerald-200 pt-4">
+                    <label className="block space-y-1.5">
+                      <span className="text-[11px] font-extrabold text-gray-800">비팔로워에게 처음 보낼 메시지</span>
+                      <textarea
+                        value={followerPromptMessage}
+                        onChange={(event) => setFollowerPromptMessage(event.target.value)}
+                        maxLength={900}
+                        rows={3}
+                        className="w-full resize-none rounded-xl border border-gray-300 bg-white p-3 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                    </label>
+                    <label className="block space-y-1.5">
+                      <span className="text-[11px] font-extrabold text-gray-800">확인 버튼 문구</span>
+                      <input
+                        type="text"
+                        value={followerCheckButtonLabel}
+                        onChange={(event) => setFollowerCheckButtonLabel(event.target.value)}
+                        maxLength={20}
+                        className="w-full rounded-xl border border-gray-300 bg-white p-3 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                    </label>
+                    <label className="block space-y-1.5">
+                      <span className="text-[11px] font-extrabold text-gray-800">아직 팔로우가 아닐 때 다시 보낼 메시지</span>
+                      <textarea
+                        value={followerRetryMessage}
+                        onChange={(event) => setFollowerRetryMessage(event.target.value)}
+                        maxLength={900}
+                        rows={3}
+                        className="w-full resize-none rounded-xl border border-gray-300 bg-white p-3 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                    </label>
+                    <p className="text-[10px] font-semibold leading-4 text-emerald-700">
+                      사용자가 버튼을 누를 때마다 팔로우 상태를 다시 확인합니다. 확인되면 자료 메시지로 넘어갑니다.
+                    </p>
+                  </div>
+                )}
+              </div>
+
               <h4 className="text-base font-extrabold text-gray-900">
                 메시지를 보낸 댓글에 자동 답글도 남길까요?
               </h4>
@@ -705,18 +790,30 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
                       type="text"
                       value={newReplyInput}
                       onChange={(e) => setNewReplyInput(e.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Enter') return;
+                        event.preventDefault();
+                        const nextReplies = resolveInstagramCommentReplies(commentReplies, newReplyInput);
+                        if (nextReplies.length > commentReplies.length) {
+                          setCommentReplies(nextReplies);
+                          setNewReplyInput('');
+                        }
+                      }}
+                      maxLength={300}
                       placeholder="답글 추가 (예: DM을 확인해 주세요! ❤️)"
                       className="flex-1 px-4 py-2.5 rounded-2xl border border-gray-300 text-xs font-semibold bg-white focus:outline-none focus:ring-2 focus:ring-black"
                     />
                     <button
                       type="button"
                       onClick={() => {
-                        if (newReplyInput.trim()) {
-                          setCommentReplies([...commentReplies, newReplyInput.trim()]);
+                        const nextReplies = resolveInstagramCommentReplies(commentReplies, newReplyInput);
+                        if (nextReplies.length > commentReplies.length) {
+                          setCommentReplies(nextReplies);
                           setNewReplyInput('');
                         }
                       }}
-                      className="px-4 py-2.5 bg-black hover:bg-gray-800 text-white rounded-2xl text-xs font-bold transition cursor-pointer"
+                      disabled={!newReplyInput.trim() || commentReplies.length >= 10}
+                      className="px-4 py-2.5 bg-black hover:bg-gray-800 disabled:bg-gray-300 disabled:cursor-not-allowed text-white rounded-2xl text-xs font-bold transition cursor-pointer"
                     >
                       추가
                     </button>
@@ -773,7 +870,14 @@ export const InstagramDmRuleCreateWizardModal: React.FC<Props> = ({
           {step === 5 && (
             <button
               onClick={handleSaveAutomationRule}
-              disabled={wantCommentReply === 'yes' && commentReplies.length === 0}
+              disabled={
+                (wantCommentReply === 'yes' && !hasInstagramCommentReply(commentReplies, newReplyInput)) ||
+                (requireFollower && (
+                  !followerPromptMessage.trim() ||
+                  !followerCheckButtonLabel.trim() ||
+                  !followerRetryMessage.trim()
+                ))
+              }
               className="w-full py-4 bg-black hover:bg-gray-800 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-extrabold text-sm rounded-2xl shadow-lg transition cursor-pointer"
             >
               {editingRule ? '수정 완료' : '완료하고 저장'}

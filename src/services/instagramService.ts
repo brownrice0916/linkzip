@@ -6,6 +6,9 @@ const functions = getFunctions(app, 'asia-northeast3');
 
 export interface InstagramConnectionStatus {
   connected: boolean;
+  hasSavedConnection?: boolean;
+  disconnectedReason?: string;
+  previousUsername?: string;
   planLocked?: boolean;
   plan?: 'basic' | 'standard' | 'premium';
   monthlyUsage?: number;
@@ -32,8 +35,8 @@ export interface InstagramMediaItem {
   timestamp: string;
 }
 
-export async function startInstagramConnection(): Promise<void> {
-  const callable = httpsCallable<{ returnOrigin: string }, { authorizationUrl: string }>(
+export async function startInstagramConnection(profileId: string): Promise<void> {
+  const callable = httpsCallable<{ returnOrigin: string; profileId: string }, { authorizationUrl: string }>(
     functions,
     'startInstagramOAuth',
   );
@@ -41,41 +44,41 @@ export async function startInstagramConnection(): Promise<void> {
   // pins that URI -- so the callback needs to be told where to send the browser
   // once it is done. Anything but linkzip.kr or a loopback address is ignored
   // server-side.
-  const result = await callable({ returnOrigin: window.location.origin });
+  const result = await callable({ returnOrigin: window.location.origin, profileId });
   if (!result.data.authorizationUrl.startsWith('https://www.instagram.com/')) {
     throw new Error('안전하지 않은 인스타그램 로그인 주소입니다.');
   }
   window.location.assign(result.data.authorizationUrl);
 }
 
-export async function getInstagramConnection(): Promise<InstagramConnectionStatus> {
-  const callable = httpsCallable<undefined, InstagramConnectionStatus>(
+export async function getInstagramConnection(profileId: string): Promise<InstagramConnectionStatus> {
+  const callable = httpsCallable<{ profileId: string }, InstagramConnectionStatus>(
     functions,
     'getInstagramConnectionStatus',
   );
-  return (await callable()).data;
+  return (await callable({ profileId })).data;
 }
 
-export async function disconnectInstagramConnection(): Promise<void> {
-  const callable = httpsCallable<undefined, { disconnected: boolean }>(
+export async function disconnectInstagramConnection(profileId: string): Promise<void> {
+  const callable = httpsCallable<{ profileId: string }, { disconnected: boolean }>(
     functions,
     'disconnectInstagram',
   );
-  await callable();
+  await callable({ profileId });
 }
 
-export async function saveInstagramRules(rules: DMAutomationRule[]): Promise<void> {
+export async function saveInstagramRules(profileId: string, rules: DMAutomationRule[]): Promise<void> {
   const callable = httpsCallable<
-    { rules: DMAutomationRule[] },
+    { profileId: string; rules: DMAutomationRule[] },
     { saved: boolean; count: number }
   >(functions, 'saveInstagramAutomationRules');
-  await callable({ rules });
+  await callable({ profileId, rules });
 }
 
-export async function listInstagramMedia(): Promise<InstagramMediaItem[]> {
-  const callable = httpsCallable<undefined, { media: InstagramMediaItem[] }>(
+export async function listInstagramMedia(profileId: string): Promise<InstagramMediaItem[]> {
+  const callable = httpsCallable<{ profileId: string }, { media: InstagramMediaItem[] }>(
     functions,
     'listInstagramMedia',
   );
-  return (await callable()).data.media;
+  return (await callable({ profileId })).data.media;
 }

@@ -12,7 +12,9 @@ import {
 
 test('uses ten monthly payments for a twelve month pass', () => {
   const standard = MEMBERSHIP_PLANS.find((plan) => plan.id === 'standard')!;
-  assert.equal(membershipCheckoutAmount(standard, 'annual'), 39_000);
+  const premium = MEMBERSHIP_PLANS.find((plan) => plan.id === 'premium')!;
+  assert.equal(membershipCheckoutAmount(standard, 'annual'), 19_000);
+  assert.equal(membershipCheckoutAmount(premium, 'annual'), 59_000);
 });
 
 test('downgrades an expired paid membership to basic', () => {
@@ -41,7 +43,7 @@ test('blocks new overages but preserves downgraded data', () => {
   const existing = [{id: 'one'}, {id: 'two'}];
   assert.equal(validateWorkspacesForPlan(existing, 'basic', existing), null);
   assert.match(validateWorkspacesForPlan([...existing, {id: 'three'}], 'basic', existing) || '', /최대 1개/);
-  assert.match(validateWorkspacesForPlan([{id: 'one', customLinks: [{type: 'customer_info'}]}], 'basic') || '', /스탠다드/);
+  assert.equal(validateWorkspacesForPlan([{id: 'one', customLinks: [{type: 'customer_info'}]}], 'basic'), null);
 });
 
 test('does not limit the number of content blocks on any plan', () => {
@@ -49,12 +51,13 @@ test('does not limit the number of content blocks on any plan', () => {
   assert.equal(validateWorkspacesForPlan([{ id: 'one', customLinks: manyBlocks }], 'basic'), null);
 });
 
-test('does not limit products or Instagram DM automation by plan', () => {
+test('does not limit product counts while DM automation uses dedicated quotas', () => {
   const products = Array.from({ length: 200 }, () => ({}));
   assert.equal(validateWorkspacesForPlan([{
     id: 'one',
     customLinks: [{ type: 'sales', salesConfig: { products } }],
   }], 'basic'), null);
+  assert.equal(MEMBERSHIP_PLANS.find((plan) => plan.id === 'basic')?.monthlyPrice, 0);
 });
 
 test('previews advanced themes but prevents a new basic-plan save', () => {

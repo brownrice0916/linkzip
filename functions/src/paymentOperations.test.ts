@@ -1,7 +1,54 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {decidePaymentReconciliation, planPaymentRefund} from "./paymentOperations.js";
+import {
+  assertPaymentCallbackMatchesOrder,
+  decidePaymentReconciliation,
+  isTossConfirmationOutcomeUncertain,
+  planPaymentRefund,
+  providerPaymentMatches,
+  tossSecretRoleForPayment,
+} from "./paymentOperations.js";
+
+test("paid and in-flight callbacks require the exact stored payment key", () => {
+  assert.equal(assertPaymentCallbackMatchesOrder({
+    localStatus: "PAID", localAmount: 12000, callbackAmount: 12000,
+    storedPaymentKey: "pay_original", callbackPaymentKey: "pay_original",
+  }), "return-paid");
+  assert.equal(assertPaymentCallbackMatchesOrder({
+    localStatus: "CONFIRMING", localAmount: 12000, callbackAmount: 12000,
+    pendingPaymentKey: "pay_original", callbackPaymentKey: "pay_original",
+  }), "resume-confirmation");
+  assert.throws(() => assertPaymentCallbackMatchesOrder({
+    localStatus: "PAID", localAmount: 12000, callbackAmount: 12000,
+    storedPaymentKey: "pay_original", callbackPaymentKey: "pay_attacker",
+  }), /PAYMENT_KEY_MISMATCH/);
+  assert.throws(() => assertPaymentCallbackMatchesOrder({
+    localStatus: "CONFIRMING", localAmount: 12000, callbackAmount: 12000,
+    pendingPaymentKey: "pay_original", callbackPaymentKey: "pay_attacker",
+  }), /PAYMENT_KEY_MISMATCH/);
+});
+
+test("provider success must match order, amount, payment key, and DONE status", () => {
+  const base = {orderId: "LZ-20260819-AAAAAAAAAA", amount: 12000, paymentKey: "pay_original"};
+  assert.equal(providerPaymentMatches({...base, provider: {orderId: base.orderId, totalAmount: 12000, paymentKey: "pay_original", status: "DONE"}}), true);
+  assert.equal(providerPaymentMatches({...base, provider: {orderId: base.orderId, totalAmount: 12000, paymentKey: "pay_other", status: "DONE"}}), false);
+  assert.equal(providerPaymentMatches({...base, provider: {orderId: base.orderId, totalAmount: 12000, paymentKey: "pay_original", status: "IN_PROGRESS"}}), false);
+});
+
+test("ambiguous Toss errors retain the operation for lookup reconciliation", () => {
+  assert.equal(isTossConfirmationOutcomeUncertain(400, "ALREADY_PROCESSED_PAYMENT"), true);
+  assert.equal(isTossConfirmationOutcomeUncertain(429, "TOO_MANY_REQUESTS_ERROR"), true);
+  assert.equal(isTossConfirmationOutcomeUncertain(503, "UNKNOWN"), true);
+  assert.equal(isTossConfirmationOutcomeUncertain(400, "INVALID_REQUEST"), false);
+});
+
+test("selects the merchant secret that created each payment", () => {
+  assert.equal(tossSecretRoleForPayment({kind: "sales", paymentProvider: "toss"}), "sales");
+  assert.equal(tossSecretRoleForPayment({kind: "donation", paymentProvider: "toss"}), "sales");
+  assert.equal(tossSecretRoleForPayment({kind: "membership", paymentProvider: "toss"}), "default");
+  assert.equal(tossSecretRoleForPayment({kind: "membership", paymentProvider: "toss_billing"}), "billing");
+});
 
 test("plans a full refund when amount is omitted", () => {
   assert.deepEqual(planPaymentRefund({paidAmount: 20000, refundedAmount: 0}), {

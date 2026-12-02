@@ -70,6 +70,7 @@ const formatCompactDateLabel = (dateKey: string, includeYear = true) => {
 export const AnalyticsEditor: React.FC = () => {
   const {
     user,
+    activeProfileId,
     socialLinks,
     customLinks,
     analyticsDailyHistory,
@@ -110,7 +111,7 @@ export const AnalyticsEditor: React.FC = () => {
   const analyticsQueryEnd = earliestAvailableDate && requestedRange.endDate < earliestAvailableDate
     ? earliestAvailableDate
     : requestedRange.endDate;
-  const analyticsQueryKey = `${user?.uid || ''}:${analyticsQueryStart}:${analyticsQueryEnd}:${analyticsReloadKey}`;
+  const analyticsQueryKey = `${user?.uid || ''}:${activeProfileId}:${analyticsQueryStart}:${analyticsQueryEnd}:${analyticsReloadKey}`;
 
   useEffect(() => {
     if (!user?.uid) return undefined;
@@ -122,9 +123,9 @@ export const AnalyticsEditor: React.FC = () => {
     setHasMoreAnalytics(false);
     loadAnalytics({ pageViews: 0, daily: [], linkClicks: {} });
 
-    fetchAnalyticsPage(user.uid, analyticsQueryStart, analyticsQueryEnd)
+    fetchAnalyticsPage(activeProfileId, analyticsQueryStart, analyticsQueryEnd)
       .then((page) => {
-        if (!active) return;
+        if (!active || useStore.getState().activeProfileId !== activeProfileId) return;
         const daily = [...page.daily].sort((a, b) => a.date.localeCompare(b.date));
         loadAnalytics({
           pageViews: sumAnalytics(daily).views,
@@ -135,7 +136,7 @@ export const AnalyticsEditor: React.FC = () => {
         setHasMoreAnalytics(page.hasMore);
       })
       .catch(() => {
-        if (!active) return;
+        if (!active || useStore.getState().activeProfileId !== activeProfileId) return;
         loadAnalytics({ pageViews: 0, daily: [], linkClicks: {} });
         setAnalyticsError('통계를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
       })
@@ -145,8 +146,9 @@ export const AnalyticsEditor: React.FC = () => {
 
     return () => {
       active = false;
+      activeQueryKeyRef.current = '';
     };
-  }, [analyticsQueryEnd, analyticsQueryKey, analyticsQueryStart, loadAnalytics, user?.uid]);
+  }, [activeProfileId, analyticsQueryEnd, analyticsQueryKey, analyticsQueryStart, loadAnalytics, user?.uid]);
 
   const loadMoreAnalytics = async () => {
     if (!user?.uid || !analyticsCursor || isLoadingMoreAnalytics) return;
@@ -155,12 +157,12 @@ export const AnalyticsEditor: React.FC = () => {
     setAnalyticsError(null);
     try {
       const page = await fetchAnalyticsPage(
-        user.uid,
+        activeProfileId,
         analyticsQueryStart,
         analyticsQueryEnd,
         analyticsCursor,
       );
-      if (activeQueryKeyRef.current !== requestKey) return;
+      if (activeQueryKeyRef.current !== requestKey || useStore.getState().activeProfileId !== activeProfileId) return;
       const daily = mergeAnalyticsPages(analyticsDailyHistory, page.daily)
         .sort((a, b) => a.date.localeCompare(b.date));
       loadAnalytics({
@@ -295,6 +297,7 @@ export const AnalyticsEditor: React.FC = () => {
             <span className="inline-flex items-center gap-1 rounded-full bg-gray-100 px-2.5 py-1 text-[10px] font-black text-gray-800"><Sparkles aria-hidden="true" className="h-3 w-3" />기간별 조회</span>
           </div>
           <p className="mt-1 text-xs font-semibold text-gray-500">{periodLabel}</p>
+          <p className="mt-1 text-[11px] font-semibold text-gray-400">본인 계정으로 로그인한 상태의 조회·클릭은 PC와 모바일 모두 집계하지 않습니다.</p>
         </div>
         <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
           <div className="flex w-full rounded-xl bg-gray-100 p-1 sm:w-auto" aria-label="빠른 통계 조회 기간">
@@ -327,7 +330,7 @@ export const AnalyticsEditor: React.FC = () => {
                   requestUpgradePrompt({
                     featureLabel: 'Detailed analytics',
                     title: '더 긴 기간의 통계를 확인해 보세요',
-                    description: '현재 베이직 플랜에서는 최근 7일 통계를 확인할 수 있습니다. 스탠다드는 최근 90일, 프리미엄은 전체 기간을 직접 지정해 분석할 수 있어요.',
+                    description: '현재 무료 플랜에서는 최근 7일 통계를 확인할 수 있습니다. 크리에이터는 최근 30일, 비즈니스는 최근 90일까지 분석할 수 있어요.',
                   });
                   return;
                 }

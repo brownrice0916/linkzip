@@ -8,21 +8,23 @@ import {
 interface DonationFeedProps {
   ownerUid?: string;
   blockId: string;
+  targetUsername: string;
   style?: React.CSSProperties;
 }
 
-export const DonationFeed: React.FC<DonationFeedProps> = ({ ownerUid, blockId, style }) => {
+export const DonationFeed: React.FC<DonationFeedProps> = ({ ownerUid, blockId, targetUsername, style }) => {
   const [donations, setDonations] = useState<DonationRecord[]>([]);
 
   useEffect(() => {
-    if (!ownerUid) {
+    setDonations([]);
+    if (!ownerUid || !targetUsername) {
       setDonations([]);
       return;
     }
-    return subscribeToPublicDonations(ownerUid, blockId, setDonations, (error) => {
+    return subscribeToPublicDonations(ownerUid, blockId, targetUsername, setDonations, (error) => {
       console.warn('Unable to load donation feed:', error);
     });
-  }, [blockId, ownerUid]);
+  }, [blockId, ownerUid, targetUsername]);
 
   if (donations.length === 0) return null;
 

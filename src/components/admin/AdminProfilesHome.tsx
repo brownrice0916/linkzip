@@ -4,7 +4,6 @@ import { Bug, Plus, Trash2, X } from 'lucide-react';
 import LinkTreePreview from '../LinkTreePreview';
 import { useStore, type ProfileWorkspace } from '../../store/useStore';
 import { normalizeUsername } from '../../domain/profileData';
-import PrivateBetaBadge from '../PrivateBetaBadge';
 import { entitlementsForPlan } from '../../domain/membershipPlans';
 import { saveUserProfilesData } from '../../services/userService';
 import { requestUpgradePrompt } from '../UpgradePromptHost';
@@ -32,6 +31,9 @@ const profilePreviewBackdrop = (workspace: ProfileWorkspace) => {
 
 const workspaceFromCurrentState = (state: ReturnType<typeof useStore.getState>): ProfileWorkspace => ({
   id: state.activeProfileId || 'primary',
+  teamMembers: state.teamMembers,
+  alimtalkSettings: state.alimtalkSettings,
+  metaAccessToken: state.metaAccessToken,
   profile: state.profile,
   templateType: state.templateType,
   templateValue: state.templateValue,
@@ -49,6 +51,7 @@ const workspaceFromCurrentState = (state: ReturnType<typeof useStore.getState>):
     buttonTextOpacity: state.buttonTextOpacity,
     fontFamily: state.fontFamily,
     titleFontFamily: state.titleFontFamily,
+    pageTextWeight: state.pageTextWeight,
     pageTextColor: state.pageTextColor,
     pageTextOpacity: state.pageTextOpacity,
     backgroundOpacity: state.backgroundOpacity,
@@ -87,8 +90,8 @@ const AdminProfilesHome: React.FC = () => {
     featureLabel: isKo ? '프로필 추가' : 'More profiles',
     title: isKo ? '프로필을 더 만들어 보세요' : 'Create more profiles',
     description: isKo
-      ? `현재 플랜은 프로필을 최대 ${maxProfiles}개까지 만들 수 있습니다. 스탠다드는 3개, 프리미엄은 5개까지 운영할 수 있어요.`
-      : `Your plan supports ${maxProfiles} profile(s). Standard supports 3 and Premium supports 5.`,
+      ? `현재 플랜은 프로필을 최대 ${maxProfiles}개까지 만들 수 있습니다. 크리에이터는 3개, 비즈니스는 10개까지 운영할 수 있어요.`
+      : `Your plan supports ${maxProfiles} profile(s). Creator supports 3 and Business supports 10.`,
   });
 
   const openWorkspace = (workspace: ProfileWorkspace) => {
@@ -121,11 +124,7 @@ const AdminProfilesHome: React.FC = () => {
         ? remainingWorkspaces[0].id
         : latestState.activeProfileId;
       if (latestState.user?.uid) {
-        await saveUserProfilesData(latestState.user.uid, remainingWorkspaces, nextActiveProfileId, {
-          teamMembers: latestState.teamMembers,
-          alimtalkSettings: latestState.alimtalkSettings,
-          pageViews: latestState.pageViews,
-        });
+        await saveUserProfilesData(latestState.user.uid, remainingWorkspaces, nextActiveProfileId);
       }
       useStore.getState().deleteProfileWorkspace(workspace.id);
       useStore.getState().markSaved();
@@ -172,10 +171,7 @@ const AdminProfilesHome: React.FC = () => {
     <div className="admin-profiles-home min-h-screen bg-[#f5f5f3] text-gray-950">
       <header className="sticky top-0 z-20 flex h-20 items-center justify-between border-b border-gray-200 bg-white/95 px-5 backdrop-blur sm:px-8">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <p className="text-xs font-black uppercase tracking-[0.18em] text-[#ff5f35]">LinkZip</p>
-            <PrivateBetaBadge language={state.language} compact />
-          </div>
+          <p className="text-xs font-black uppercase tracking-[0.18em] text-[#ff5f35]">LinkZip</p>
           <h1 className="text-xl font-black tracking-tight sm:text-2xl">{isKo ? '내 프로필' : 'My profiles'}</h1>
         </div>
         <button type="button" onClick={() => navigate('/admin/bug-report', { state: { sourceUrl: window.location.href } })} className="flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-2 border-[#171714] bg-[#ffcf4a] px-4 text-xs font-black text-[#171714] shadow-[4px_4px_0_#171714] outline-none transition hover:-translate-y-0.5 hover:bg-[#d9ff67] focus-visible:ring-2 focus-visible:ring-[#ff5f35] focus-visible:ring-offset-2 sm:h-13 sm:gap-2 sm:px-6 sm:text-base">

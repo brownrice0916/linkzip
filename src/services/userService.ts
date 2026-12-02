@@ -6,15 +6,20 @@ import {
   type DocumentData,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { isValidUsername, normalizeUsername, sanitizePublicLinks } from '../domain/profileData';
+import { isValidUsername, normalizeUsername, sanitizePublicLinks, sanitizePublicProfile } from '../domain/profileData';
 import { resolveActiveMembershipPlan, validateWorkspacesForPlan } from '../domain/membershipPlans';
 import type { CustomLink, ProfileWorkspace, VerifiedAccountInfo } from '../store/useStore';
 import { getE2EPublicProfile, getE2EUserData, isE2ERuntime, saveE2EUserData } from '../lib/e2eRuntime';
+import { limitProfileSocialLinks } from '../lib/social';
 
 export interface ResolvedUser {
   uid: string;
   data: DocumentData;
 }
+
+const USER_LOOKUP_CACHE_TTL = 5_000;
+const pendingUserLookups = new Map<string, Promise<ResolvedUser | null>>();
+const recentUserLookups = new Map<string, { resolved: ResolvedUser; cachedAt: number }>();
 
 const PUBLIC_PROFILE_CACHE_PREFIX = 'linkzip:public-profile:v2:';
 const PUBLIC_PROFILE_CACHE_TTL = 10 * 60 * 1000;
@@ -54,8 +59,27 @@ export async function getUserByUid(uid: string): Promise<ResolvedUser | null> {
     const data = getE2EUserData(uid);
     return data ? { uid, data } : null;
   }
-  const snapshot = await getDoc(doc(db, 'users', uid));
-  return snapshot.exists() ? { uid: snapshot.id, data: snapshot.data() } : null;
+
+  const cached = recentUserLookups.get(uid);
+  if (cached && Date.now() - cached.cachedAt < USER_LOOKUP_CACHE_TTL) {
+    return cached.resolved;
+  }
+
+  const pending = pendingUserLookups.get(uid);
+  if (pending) return pending;
+
+  const request = getDoc(doc(db, 'users', uid)).then((snapshot) => {
+    if (!snapshot.exists()) return null;
+    const resolved = { uid: snapshot.id, data: snapshot.data() };
+    recentUserLookups.set(uid, { resolved, cachedAt: Date.now() });
+    return resolved;
+  });
+  pendingUserLookups.set(uid, request);
+  try {
+    return await request;
+  } finally {
+    pendingUserLookups.delete(uid);
+  }
 }
 
 export async function resolveUserByUsername(username: string): Promise<ResolvedUser | null> {
@@ -90,10 +114,7 @@ export async function resolveUserByUsername(username: string): Promise<ResolvedU
 }
 
 const toPublicProfile = (data: DocumentData, username: string, ownerUid: string) => {
-  const profile = { ...(data.profile || {}), username };
-  delete profile.verifiedAccount;
-  if (!profile.showEmail) delete profile.email;
-  delete profile.phone;
+  const profile = sanitizePublicProfile({ ...(data.profile || {}), username });
 
   return {
     ownerUid,
@@ -101,7 +122,7 @@ const toPublicProfile = (data: DocumentData, username: string, ownerUid: string)
     profile,
     template: data.template || { type: 'preset', value: 'minimalist' },
     design: data.design || {},
-    socialLinks: data.socialLinks || [],
+    socialLinks: limitProfileSocialLinks(data.socialLinks || []),
     customLinks: sanitizePublicLinks(data.customLinks || []),
     updatedAt: new Date().toISOString(),
   };
@@ -111,7 +132,7 @@ const workspaceToDocumentData = (workspace: ProfileWorkspace) => ({
   profile: workspace.profile,
   template: { type: workspace.templateType, value: workspace.templateValue },
   design: workspace.design,
-  socialLinks: workspace.socialLinks,
+  socialLinks: limitProfileSocialLinks(workspace.socialLinks),
   customLinks: workspace.customLinks,
 });
 
@@ -146,9 +167,15 @@ export async function saveUserProfilesData(
   globalData: DocumentData = {},
 ): Promise<void> {
   if (workspaces.length === 0) throw new Error('저장할 프로필이 없습니다.');
+  // Profile-private values live only in their workspace, including when an
+  // older caller still supplies them in the account-wide argument.
+  const accountData = { ...globalData };
+  for (const key of ['teamMembers', 'alimtalkSettings', 'metaAccessToken', 'instagramAccount', 'dmRules', 'pageViews', 'analyticsDailyHistory', 'analyticsLinkClicks']) {
+    delete accountData[key];
+  }
 
   if (isE2ERuntime) {
-    await saveE2EUserData(uid, workspaces, activeProfileId, globalData);
+    await saveE2EUserData(uid, workspaces, activeProfileId, accountData);
     return;
   }
 
@@ -256,7 +283,7 @@ export async function saveUserProfilesData(
     const activeWorkspace = normalizedWorkspaces.find((workspace) => workspace.id === activeProfileId) || normalizedWorkspaces[0];
     const activeData = workspaceToDocumentData(activeWorkspace);
     transaction.set(userRef, {
-      ...globalData,
+      ...accountData,
       ...activeData,
       username: activeWorkspace.profile.username,
       profileWorkspaces: normalizedWorkspaces,

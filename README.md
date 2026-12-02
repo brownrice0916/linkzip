@@ -52,5 +52,10 @@ guestbooks/{entryId}                     공개 방명록
 Firebase 배포 전에 프로젝트 환경에 맞게 규칙을 검토한 뒤 다음처럼 배포합니다.
 
 ```bash
-firebase deploy --only firestore:rules,storage,hosting
+firebase deploy --only firestore:rules,firestore:indexes,storage,hosting
 ```
+
+방명록과 답글의 최신순 조회에는 `firestore.indexes.json`에 정의된 복합 색인이
+필요합니다. 배포 시 색인을 포함하고, Firebase 콘솔에서 두 컬렉션의 색인이
+`Enabled` 상태가 되었는지 확인합니다. 색인이 누락되거나 생성 중이면 조회가
+`FAILED_PRECONDITION` 오류로 실패합니다.

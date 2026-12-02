@@ -39,7 +39,7 @@ import { confirmInPage } from "../../utils/confirmInPage";
 const SHOW_LEGACY_COMMERCE_IN_CUSTOMER_DATA = false;
 
 export const GrowthEditor: React.FC = () => {
-  const { user, profile, customLinks, language, membershipPlan } = useStore();
+  const { user, profile, activeProfileId, customLinks, language, membershipPlan } = useStore();
   const planEntitlements = entitlementsForPlan(membershipPlan);
   const tr = (ko: string, en: string) => language === 'ko' ? ko : en;
 
@@ -55,31 +55,26 @@ export const GrowthEditor: React.FC = () => {
   const [buyersExpanded, setBuyersExpanded] = useState(false);
   const [bankTransferOrders, setBankTransferOrders] = useState<BankTransferOrderSummary[]>([]);
 
-  // Fetch collected customer data from Firestore
   useEffect(() => {
-    const fetchData = async () => {
-      if (!user?.uid) {
-        return;
-      }
-      try {
-        setCollectedData(await listCustomerData(user.uid));
-      } catch (err) {
-        console.error('Error fetching collected customer data:', err);
-      }
-    };
-
-    fetchData();
-  }, [user]);
+    let active = true;
+    setCollectedData([]);
+    if (user?.uid) {
+      void listCustomerData(activeProfileId).then((records) => {
+        if (active) setCollectedData(records);
+      }).catch((error) => console.error('Error fetching collected customer data:', error));
+    }
+    return () => { active = false; };
+  }, [user?.uid, activeProfileId]);
 
   useEffect(() => {
     if (!user?.uid) {
       setAnonymousMessages([]);
       return;
     }
-    return subscribeToAnonymousMessages(user.uid, setAnonymousMessages, (error) => {
+    return subscribeToAnonymousMessages(user.uid, profile.username, setAnonymousMessages, (error) => {
       console.error('Error fetching anonymous messages:', error);
     });
-  }, [user?.uid]);
+  }, [user?.uid, profile.username]);
 
   useEffect(() => {
     if (!user?.uid) {
@@ -87,7 +82,7 @@ export const GrowthEditor: React.FC = () => {
       return;
     }
     let active = true;
-    const refresh = () => void listBankTransferOrders().then((orders) => {
+    const refresh = () => void listBankTransferOrders(false, profile.username).then((orders) => {
       if (active) setBankTransferOrders(orders);
     }).catch((error) => {
       console.error('Error fetching bank transfer orders:', error);
@@ -170,7 +165,7 @@ export const GrowthEditor: React.FC = () => {
     try {
       if (order.paymentProvider === 'bank_transfer') {
         await manageBankTransferOrder(order.orderNumber, status === 'paid' ? 'confirm' : 'cancel');
-        setBankTransferOrders(await listBankTransferOrders());
+        setBankTransferOrders(await listBankTransferOrders(false, profile.username));
       } else {
         await updateSalesOrderStatus(user.uid, order.id, status);
       }
@@ -190,7 +185,7 @@ export const GrowthEditor: React.FC = () => {
     try {
       if (order.paymentProvider === 'bank_transfer') {
         await manageBankTransferOrder(order.orderNumber, 'restore');
-        setBankTransferOrders(await listBankTransferOrders());
+        setBankTransferOrders(await listBankTransferOrders(false, profile.username));
       } else {
         await updateSalesOrderStatus(user.uid, order.id, 'pending');
       }
@@ -203,7 +198,7 @@ export const GrowthEditor: React.FC = () => {
   const handleDonationTransfer = async (order: BankTransferOrderSummary, action: 'confirm' | 'cancel') => {
     try {
       await manageBankTransferOrder(order.orderNumber, action);
-      setBankTransferOrders(await listBankTransferOrders());
+      setBankTransferOrders(await listBankTransferOrders(false, profile.username));
     } catch (error) {
       alert(error instanceof Error ? error.message : '후원 입금 상태를 변경하지 못했습니다.');
     }
@@ -256,7 +251,7 @@ export const GrowthEditor: React.FC = () => {
     if (!await confirmInPage('이 수집 항목을 삭제하시겠습니까?', { confirmLabel: '항목 삭제' })) return;
     try {
       if (user?.uid) {
-        await removeCustomerData(user.uid, id);
+        await removeCustomerData(activeProfileId, id);
       }
       setCollectedData(prev => prev.filter(item => item.id !== id));
     } catch (err) {
@@ -269,7 +264,7 @@ export const GrowthEditor: React.FC = () => {
       requestUpgradePrompt({
         featureLabel: 'CSV export',
         title: '고객 데이터를 엑셀로 내려받아 보세요',
-        description: '고객 데이터 CSV 내보내기는 스탠다드 플랜부터 이용할 수 있습니다. 수집한 고객 정보를 내려받아 마케팅과 고객 관리에 활용해 보세요.',
+        description: '고객 데이터 CSV 내보내기는 크리에이터 플랜부터 이용할 수 있습니다. 수집한 고객 정보를 내려받아 마케팅과 고객 관리에 활용해 보세요.',
       });
       return;
     }
@@ -691,7 +686,7 @@ export const GrowthEditor: React.FC = () => {
                 className="px-4 py-2.5 bg-black hover:bg-gray-800 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shrink-0 cursor-pointer"
               >
                 <FileText className="w-4 h-4" />
-                <span>{planEntitlements.canExportCustomerData ? 'CSV 엑셀 다운로드' : '스탠다드에서 다운로드'}</span>
+                <span>{planEntitlements.canExportCustomerData ? 'CSV 엑셀 다운로드' : '크리에이터에서 다운로드'}</span>
               </button>
             </div>
 

@@ -34,7 +34,7 @@ export const SubscriptionVisitorSheet: React.FC<SubscriptionVisitorSheetProps> =
     try {
       setSubmitting(true);
       if (ownerUid) {
-        await submitCustomerData(ownerUid, {
+        await submitCustomerData(ownerUid, profile.username, {
           blockId: block.id,
           email: email.trim(),
           createdAt: new Date().toISOString(),

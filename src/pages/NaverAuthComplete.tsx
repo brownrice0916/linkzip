@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react';
 import { finishNaverLogin } from '../services/naverAuthService';
 import LinkZipLogo from '../components/brand/LinkZipLogo';
 import { authFlowReturnPath } from '../constants/authFlow';
+import { resolveSocialAuthDestination } from '../services/socialAuthCompletionService';
 
 const NaverAuthComplete = () => {
   const [error, setError] = useState('');
@@ -11,8 +12,9 @@ const NaverAuthComplete = () => {
     let active = true;
     const hash = window.location.hash;
     void finishNaverLogin(hash)
-      .then(() => {
-        if (active) window.location.replace(authFlowReturnPath());
+      .then(resolveSocialAuthDestination)
+      .then((destination) => {
+        if (active) window.location.replace(destination);
       })
       .catch((caught: unknown) => {
         if (!active) return;

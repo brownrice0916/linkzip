@@ -25,8 +25,12 @@ export const getProfileStorefrontProducts = (
   profile: UserProfile,
   _customLinks: CustomLink[],
 ): StorefrontProduct[] => {
-  if (profile.storefront?.enabled) {
-    return (profile.storefront.products || []).map((storeProduct, productIndex) => {
+  if (profile.storefront?.enabled
+    && profile.storefront.checkoutAvailability === 'internal'
+    && profile.storefront.sellerVerificationStatus === 'approved') {
+    return (profile.storefront.products || [])
+      .filter((storeProduct) => storeProduct.enabled !== false && storeProduct.productType === 'digital_file')
+      .map((storeProduct, productIndex) => {
       const product: ProductItem = {
         id: storeProduct.id,
         name: storeProduct.name,
@@ -61,7 +65,7 @@ export const getProfileStorefrontProducts = (
         image: storeProduct.imageUrl,
         salesType: storeProduct.productType || 'product',
       };
-    });
+      });
   }
   return [];
 };

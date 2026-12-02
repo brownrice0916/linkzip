@@ -195,10 +195,14 @@ Secret Manager/승인된 비밀 저장소에 별도 보관한다.
 값이 아니라 **이름, 소유자, 복구 위치, 마지막 확인일**만 재해 복구 기록에 둔다.
 현재 Functions가 사용하는 이름은 다음과 같다.
 
-`TOSS_SECRET_KEY`, `KAKAO_REST_API_KEY`, `KAKAO_CLIENT_SECRET`,
+`TOSS_SECRET_KEY`, `TOSS_BILLING_ENCRYPTION_KEY`, `KAKAO_REST_API_KEY`, `KAKAO_CLIENT_SECRET`,
 `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`, `RESEND_API_KEY`,
 `META_WEBHOOK_VERIFY_TOKEN`, `META_APP_SECRET`, `META_INSTAGRAM_APP_ID`,
 `META_INSTAGRAM_APP_SECRET`, `META_TOKEN_ENCRYPTION_KEY`
+
+`TOSS_BILLING_ENCRYPTION_KEY`는 빌링키를 AES-256-GCM으로 암호화하는 별도 키이며,
+32바이트 난수를 base64로 인코딩한 값이어야 한다. 운영 중 값을 임의로 교체하면 기존
+정기결제 빌링키를 복호화할 수 없으므로 백업·복구 및 키 회전 절차에 반드시 포함한다.
 
 Google/Kakao/Naver/Meta/Toss의 콘솔 앱 설정, 허용 도메인, 리디렉션 URI,
 웹훅 등록도 별도 캡처 또는 내보내기로 관리한다.

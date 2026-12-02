@@ -23,6 +23,25 @@
 - Toss refunds use a per-request idempotency key and a Firestore `REFUNDING`
   lock, so two administrators cannot refund the same remaining balance at the
   same time.
+- Paid and in-flight success callbacks must present the exact stored
+  `paymentKey`; replaying a paid order with another key cannot mint a new
+  digital-download token.
+- Initial membership billing attempts that remain `PROCESSING` for more than
+  10 minutes are queried by `orderId` every 15 minutes and are activated only
+  when order ID, amount, payment key, and provider `DONE` status all match.
+- Sales, donation, legacy membership, and billing payments select the same
+  merchant secret for confirmation, lookup, and refund. A public production
+  origin accepts only `live_` keys; Toss sandbox keys are loopback-only.
+- Account deletion first stops the billing schedule and deletes active or
+  pending Toss billing keys. If provider deletion cannot be confirmed, account
+  deletion stops instead of leaving an unreachable recurring charge.
+- Refunds are blocked after payout enters `requesting`, `requested`,
+  `in_progress`, or `completed`; an operator must reconcile the payout first.
+- A current membership can be automatically refunded only in full. The refund
+  locks recurring billing, downgrades the account, and marks the billing key
+  for provider deletion. Older-period and partial membership refunds require
+  explicit manual review so a historical refund cannot silently cancel the
+  wrong current subscription.
 
 ## Alert rules to create before launch
 
@@ -39,6 +58,7 @@ Create Cloud Monitoring log-based alerts for these messages:
 - `Toss refund response did not match stored order`
 - `Toss payment confirmation network error`
 - `Toss refund network error`
+- `Stale initial membership billing requires reconciliation`
 
 Send alerts to at least two channels (for example email plus Slack/SMS). Keep a
 daily Firestore check for open `paymentMonitoringAlerts` and

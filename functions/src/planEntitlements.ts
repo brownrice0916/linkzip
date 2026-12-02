@@ -43,27 +43,27 @@ export const PLAN_ENTITLEMENTS: Record<MembershipPlan, PlanEntitlements> = {
     maxProductsPerProfile: null,
     maxCustomerRecords: 20,
     analyticsDays: 7,
-    maxInstagramRules: null,
-    maxInstagramDeliveriesPerMonth: null,
+    maxInstagramRules: 1,
+    maxInstagramDeliveriesPerMonth: 100,
     maxPageStickers: 10,
     maxAnimatedStickers: 0,
-    canUseCustomerForms: false,
+    canUseCustomerForms: true,
     canExportCustomerData: false,
     canHideBranding: false,
     canUseAnimatedStickers: false,
     salesFeePercent: 5,
   },
   standard: {
-    maxProfiles: 3,
+    maxProfiles: 1,
     maxBlocksPerProfile: null,
     maxSharedFileBlocks: 5,
     maxSharedFileBytes: 20 * 1024 * 1024,
     maxSharedFileDownloadsPerDay: 100,
     maxProductsPerProfile: null,
-    maxCustomerRecords: 1_000,
-    analyticsDays: 90,
-    maxInstagramRules: null,
-    maxInstagramDeliveriesPerMonth: null,
+    maxCustomerRecords: 200,
+    analyticsDays: 30,
+    maxInstagramRules: 5,
+    maxInstagramDeliveriesPerMonth: 500,
     maxPageStickers: 10,
     maxAnimatedStickers: 3,
     canUseCustomerForms: true,
@@ -73,16 +73,16 @@ export const PLAN_ENTITLEMENTS: Record<MembershipPlan, PlanEntitlements> = {
     salesFeePercent: 2,
   },
   premium: {
-    maxProfiles: 5,
+    maxProfiles: 3,
     maxBlocksPerProfile: null,
     maxSharedFileBlocks: 20,
     maxSharedFileBytes: 100 * 1024 * 1024,
     maxSharedFileDownloadsPerDay: 500,
     maxProductsPerProfile: null,
-    maxCustomerRecords: 10_000,
-    analyticsDays: null,
-    maxInstagramRules: null,
-    maxInstagramDeliveriesPerMonth: null,
+    maxCustomerRecords: 1_000,
+    analyticsDays: 90,
+    maxInstagramRules: 100,
+    maxInstagramDeliveriesPerMonth: 2_000,
     maxPageStickers: 15,
     maxAnimatedStickers: 5,
     canUseCustomerForms: true,
@@ -120,6 +120,15 @@ export const resolveActiveMembershipPlan = (
 export const entitlementsForUser = (data: FirebaseFirestore.DocumentData | undefined) => {
   const plan = resolveActiveMembershipPlan(data);
   return {plan, entitlements: PLAN_ENTITLEMENTS[plan]};
+};
+
+export const instagramDmAddonCreditsForUser = (
+  data: FirebaseFirestore.DocumentData | undefined,
+  now = Date.now(),
+) => {
+  const expiresAt = timestampMillis(data?.instagramDmAddonExpiresAt);
+  if (expiresAt === null || expiresAt <= now) return 0;
+  return Math.max(0, Math.floor(Number(data?.instagramDmAddonCredits || 0)));
 };
 
 export const isBetaLifetimePremium = (data: FirebaseFirestore.DocumentData | undefined) =>

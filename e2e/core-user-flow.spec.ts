@@ -7,8 +7,6 @@ test('signup, login, profile save, and bank-transfer order complete as one isola
   const password = 'E2E-password-1234';
 
   await page.goto('/signup');
-  await page.getByLabel('초대코드', { exact: true }).fill('E2-E2E2E-E2E2E');
-  await page.getByRole('button', { name: '초대코드 확인' }).click();
   await page.getByLabel('이메일', { exact: true }).fill(email);
   await page.getByLabel(/비밀번호/).fill(password);
   await page.getByRole('checkbox').check();

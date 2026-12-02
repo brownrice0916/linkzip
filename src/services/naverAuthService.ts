@@ -1,4 +1,4 @@
-import { signInWithCustomToken, updateProfile } from 'firebase/auth';
+import { signInWithCustomToken, updateProfile, type User } from 'firebase/auth';
 import { auth } from '../lib/firebase';
 
 const NAVER_COMPLETE_PATH = '/auth/naver/complete';
@@ -14,7 +14,7 @@ export function startNaverLogin(): void {
   window.location.replace(`${authOrigin}/auth/naver/start?returnTo=${encodeURIComponent(returnTo)}`);
 }
 
-export async function finishNaverLogin(hash: string): Promise<void> {
+export async function finishNaverLogin(hash: string): Promise<User> {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const token = params.get('custom_token');
   const error = params.get('error');
@@ -35,4 +35,6 @@ export async function finishNaverLogin(hash: string): Promise<void> {
   if (naverDisplayName && credential.user.displayName !== naverDisplayName) {
     await updateProfile(credential.user, { displayName: naverDisplayName });
   }
+
+  return credential.user;
 }

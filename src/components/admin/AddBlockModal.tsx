@@ -7,7 +7,6 @@ import {
   BookOpen,
   ClipboardList,
   ShoppingBag, 
-  Heart, 
   CalendarCheck, 
   Download,
   FileDown,
@@ -21,7 +20,7 @@ import { FaInstagram } from 'react-icons/fa';
 import { useStore } from '../../store/useStore';
 import { entitlementsForMember, workspaceUsage } from '../../domain/membershipPlans';
 import { requestUpgradePrompt } from '../UpgradePromptHost';
-import { STOREFRONT_AVAILABLE } from '../../config/featureFlags';
+import { PRODUCT_SALES_AVAILABLE, STOREFRONT_AVAILABLE } from '../../config/featureFlags';
 import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 
 interface AddBlockModalProps {
@@ -154,7 +153,7 @@ export const AddBlockModal: React.FC<AddBlockModalProps> = ({
       ]
     },
     {
-      title: tr('판매와 후원', 'Sales & support'),
+      title: tr('판매', 'Sales'),
       blocks: [
         { 
           id: 'digital_file_sales',
@@ -181,14 +180,6 @@ export const AddBlockModal: React.FC<AddBlockModalProps> = ({
           iconColor: 'text-white',
           disabled: true
         },
-        { 
-          id: 'donation', 
-          label: tr('후원', 'Donation'),
-          desc: tr('후원금과 응원 메시지를 받습니다.', 'Receive donations and messages of support.'),
-          icon: Heart, 
-          bgColor: 'bg-red-500', 
-          iconColor: 'text-white' 
-        },
       ]
     },
     {
@@ -207,7 +198,15 @@ export const AddBlockModal: React.FC<AddBlockModalProps> = ({
         },
       ],
     }
-  ];
+  ].map((category) => ({
+    ...category,
+    blocks: category.blocks.filter((block) => PRODUCT_SALES_AVAILABLE || ![
+      'store',
+      'digital_file_sales',
+      'product_sales',
+      'affiliate_product',
+    ].includes(block.id)),
+  })).filter((category) => category.blocks.length > 0);
 
   return createPortal(
     <div className="fixed inset-0 z-[10000] flex items-center justify-center overflow-y-auto bg-black/60 p-4 font-sans backdrop-blur-xs max-sm:items-stretch max-sm:p-0">
@@ -254,7 +253,7 @@ export const AddBlockModal: React.FC<AddBlockModalProps> = ({
                             featureLabel: b.label,
                             title: `${b.label} 사용 한도를 늘려보세요`,
                             description: b.id === 'customer_info'
-                              ? tr('고객 정보 수집 블록은 스탠다드 플랜부터 이용할 수 있습니다.', 'Customer forms are available from the Standard plan.')
+                              ? tr('고객 정보 수집 한도를 늘리려면 크리에이터 플랜을 이용해주세요.', 'Upgrade to Creator for a higher customer-form limit.')
                               : tr('현재 플랜의 블록 사용 한도에 도달했습니다. 업그레이드하면 더 많은 파일 공유 블록과 넉넉한 용량을 사용할 수 있어요.', 'You reached this plan limit. Upgrade for more file blocks and storage.'),
                           });
                           return;

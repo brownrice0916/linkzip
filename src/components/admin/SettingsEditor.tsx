@@ -92,7 +92,7 @@ const SettingsEditor = () => {
       {user?.email?.toLowerCase() === 'brownrice0916@gmail.com' && (
         <button type="button" onClick={() => navigate('/site-admin')} className="group flex w-full cursor-pointer items-center gap-4 rounded-3xl border-2 border-[#171714] bg-[#fff4c7] p-6 text-left shadow-[5px_5px_0_#ff5f35] transition hover:-translate-y-0.5 hover:bg-[#ffed9c]">
           <span className="flex h-11 w-11 items-center justify-center rounded-2xl border-2 border-[#171714] bg-[#ffcf4a] text-[#171714] transition group-hover:rotate-[-3deg]"><Key className="h-5 w-5" /></span>
-          <span className="min-w-0 flex-1"><strong className="block text-sm font-black text-[#171714]">사이트 관리자</strong><span className="mt-1 block text-xs font-semibold text-[#6d6558]">가입자와 비공개 베타 초대코드를 관리합니다.</span></span>
+          <span className="min-w-0 flex-1"><strong className="block text-sm font-black text-[#171714]">사이트 관리자</strong><span className="mt-1 block text-xs font-semibold text-[#6d6558]">가입자, 결제 및 운영 상태를 관리합니다.</span></span>
         </button>
       )}
 

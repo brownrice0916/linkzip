@@ -5,6 +5,7 @@ import LinkTreePreview from '../components/LinkTreePreview';
 import type { UserProfile, SocialLink, CustomLink, DesignSettings } from '../store/useStore';
 import { getCachedPublicProfile, resolveUserByUsername, type ResolvedUser } from '../services/userService';
 import { recordPageView } from '../services/analyticsService';
+import LoadingScreen from '../components/LoadingScreen';
 
 type PublicPageData = {
   uid: string;
@@ -88,7 +89,7 @@ const PublicProfile = () => {
         if (active && resolvedUser) {
           setUserData(toPublicPageData(resolvedUser));
           setResolvedUsername(username);
-          void recordPageView(resolvedUser.uid).catch((error) => {
+          void recordPageView(resolvedUser.uid, username).catch((error) => {
             console.warn('Unable to record page view:', error);
           });
         } else if (active && !resolvedUser) {
@@ -144,16 +145,7 @@ const PublicProfile = () => {
   }, [userData, username]);
 
   if (loading || resolvedUsername !== username) {
-    return (
-      <main className="flex min-h-[100svh] items-center justify-center bg-[#f7f7f4] px-5" aria-busy="true" aria-live="polite">
-        <div className="w-full max-w-[480px] animate-pulse rounded-[2rem] bg-white p-7 text-center shadow-sm">
-          <div className="mx-auto h-24 w-24 rounded-full bg-gray-200" aria-hidden="true" />
-          <div className="mx-auto mt-6 h-6 w-36 rounded-full bg-gray-200" aria-hidden="true" />
-          <div className="mx-auto mt-3 h-4 w-56 max-w-full rounded-full bg-gray-100" aria-hidden="true" />
-          <p className="sr-only">프로필을 불러오는 중입니다.</p>
-        </div>
-      </main>
-    );
+    return <LoadingScreen message="프로필을 불러오는 중입니다." />;
   }
 
   if (!userData) {

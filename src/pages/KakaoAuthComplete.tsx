@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react';
 import { finishKakaoLogin } from '../services/kakaoAuthService';
 import LinkZipLogo from '../components/brand/LinkZipLogo';
 import { authFlowReturnPath } from '../constants/authFlow';
+import { resolveSocialAuthDestination } from '../services/socialAuthCompletionService';
 
 const KakaoAuthComplete = () => {
   const [error, setError] = useState('');
@@ -11,8 +12,9 @@ const KakaoAuthComplete = () => {
     let active = true;
     const hash = window.location.hash;
     void finishKakaoLogin(hash)
-      .then(() => {
-        if (active) window.location.replace(authFlowReturnPath());
+      .then(resolveSocialAuthDestination)
+      .then((destination) => {
+        if (active) window.location.replace(destination);
       })
       .catch((caught: unknown) => {
         if (!active) return;

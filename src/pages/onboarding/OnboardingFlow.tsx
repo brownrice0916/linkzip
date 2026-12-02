@@ -36,6 +36,7 @@ import {
   writeOnboardingSurvey,
   type OnboardingUserType,
 } from '../../domain/onboardingSurvey';
+import { SIGNUP_INTENT_SESSION_KEY } from '../../constants/authFlow';
 
 type DraftLink = { id: string; title: string; url: string };
 
@@ -256,6 +257,7 @@ const OnboardingFlow = () => {
         customLinks: completedLinks,
       });
       clearOnboardingSurvey(user.uid);
+      sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
       navigate('/admin/content', { replace: true });
     } catch (saveError) {
       console.error('Onboarding save failed', saveError);

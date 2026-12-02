@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
-import { useStore } from '../../store/useStore';
-import { FileText, UploadCloud, Image as ImageIcon, Type, Palette, Plus, Check, Pencil, Zap } from 'lucide-react';
+import { useStore, type SocialLink } from '../../store/useStore';
+import { UploadCloud, Image as ImageIcon, Plus, Pencil, Zap } from 'lucide-react';
 import { uploadPublicImage } from '../../services/storageService';
 import clsx from 'clsx';
 import { entitlementsForPlan, isAdvancedProfileLayout } from '../../domain/membershipPlans';
@@ -8,6 +8,18 @@ import { GiphyPicker } from './GiphyPicker';
 import { ColorPickerPopover } from './ColorPickerPopover';
 import { ProfilePhotoModal } from './ProfilePhotoModal';
 import { ProfileImageCropModal } from './ProfileImageCropModal';
+import { normalizeExternalUrl } from '../../domain/profileData';
+import {
+  ANNOUNCEMENT_BANNER_MAX_DURATION_SECONDS,
+  ANNOUNCEMENT_BANNER_MIN_DURATION_SECONDS,
+  announcementDurationToSliderValue,
+  announcementSliderValueToDuration,
+  getAnnouncementBannerDuration,
+  getAnnouncementBannerSettings,
+} from '../../domain/announcementBanner';
+import { getLinkIcon } from '../../lib/icons';
+import { MAX_PROFILE_SOCIAL_LINKS } from '../../lib/social';
+import { SocialModal } from './SocialModal';
 
 const layouts = [
   { id: 'classic', label: 'Classic', desc: 'Standard circular avatar' },
@@ -27,7 +39,17 @@ const titleColors = [
 ];
 
 const ProfileEditor = () => {
-  const { profile, setProfile, user, language, membershipPlan } = useStore();
+  const {
+    profile,
+    setProfile,
+    user,
+    language,
+    membershipPlan,
+    socialLinks,
+    addSocialLink,
+    updateSocialLink,
+    removeSocialLink,
+  } = useStore();
   const isKo = language === 'ko';
   const entitlements = entitlementsForPlan(membershipPlan);
   const [uploadingField, setUploadingField] = useState<'avatar' | 'banner' | 'logo' | null>(null);
@@ -35,10 +57,52 @@ const ProfileEditor = () => {
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [isProfilePhotoOpen, setIsProfilePhotoOpen] = useState(false);
   const [avatarCrop, setAvatarCrop] = useState<{ src: string; fileName: string } | null>(null);
+  const [isSocialModalOpen, setIsSocialModalOpen] = useState(false);
+  const [editingSocialLink, setEditingSocialLink] = useState<SocialLink | null>(null);
 
   const activeLayout = profile.profileLayout || 'classic';
   const activeTitleStyle = profile.titleStyle || 'text';
   const heroImageFit = profile.heroImageFit || 'contain';
+  const profileContactType = profile.profileContactType || 'email';
+  const showProfileContact = profile.showProfileContact ?? (profile.showEmail !== false);
+  const announcementBanner = getAnnouncementBannerSettings(profile.announcementBanner);
+  const announcementDuration = getAnnouncementBannerDuration(announcementBanner);
+  const announcementSpeedLabel = announcementDuration >= 45
+    ? (isKo ? '매우 느리게' : 'Very slow')
+    : announcementDuration >= 30
+      ? (isKo ? '느리게' : 'Slow')
+      : announcementDuration >= 18
+        ? (isKo ? '여유롭게' : 'Relaxed')
+        : announcementDuration >= 12
+          ? (isKo ? '보통' : 'Normal')
+          : (isKo ? '빠르게' : 'Fast');
+
+  const updateAnnouncementBanner = (updates: Partial<typeof announcementBanner>) => {
+    setProfile({
+      ...profile,
+      announcementBanner: { ...announcementBanner, ...updates },
+    });
+  };
+
+  const closeSocialModal = () => {
+    setIsSocialModalOpen(false);
+    setEditingSocialLink(null);
+  };
+
+  const openSocialModal = (link: SocialLink | null = null) => {
+    if (!link && useStore.getState().socialLinks.length >= MAX_PROFILE_SOCIAL_LINKS) return;
+    setEditingSocialLink(link);
+    setIsSocialModalOpen(true);
+  };
+
+  const handleSaveSocial = (link: SocialLink) => {
+    if (editingSocialLink) {
+      updateSocialLink(editingSocialLink.id, link);
+      return;
+    }
+    if (useStore.getState().socialLinks.length >= MAX_PROFILE_SOCIAL_LINKS) return;
+    addSocialLink({ ...link, id: `profile-social-${Date.now()}` });
+  };
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
@@ -300,6 +364,121 @@ const ProfileEditor = () => {
 
         <hr className="border-gray-100" />
 
+        {/* A compact, profile-scoped announcement ticker shown above the cover. */}
+        <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-[150px_minmax(0,1fr)] sm:gap-8">
+          <div>
+            <h3 className="pt-1 text-sm font-bold text-gray-900">{isKo ? '흐르는 공지 배너' : 'Scrolling notice'}</h3>
+            <p className="mt-1 text-[11px] leading-4 text-gray-400">
+              {isKo ? '프로필 최상단에 한 줄 공지를 표시합니다.' : 'Show a one-line notice at the top of the profile.'}
+            </p>
+          </div>
+          <div className="space-y-4 rounded-2xl border border-gray-200 bg-gray-50/70 p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold text-gray-900">{isKo ? '배너 표시' : 'Show banner'}</p>
+                <p className="mt-0.5 text-[10px] text-gray-400">
+                  {isKo ? '문구를 입력한 뒤 켜주세요.' : 'Enter a message, then turn it on.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={announcementBanner.enabled}
+                aria-label={isKo ? '흐르는 공지 배너 표시' : 'Show scrolling notice'}
+                onClick={() => updateAnnouncementBanner({ enabled: !announcementBanner.enabled })}
+                className={clsx(
+                  'relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors',
+                  announcementBanner.enabled ? 'bg-black' : 'bg-gray-200',
+                )}
+              >
+                <span className={clsx(
+                  'absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform',
+                  announcementBanner.enabled && 'translate-x-5',
+                )} />
+              </button>
+            </div>
+
+            <label className="block space-y-2">
+              <span className="flex items-center justify-between text-xs font-bold text-gray-700">
+                <span>{isKo ? '공지 문구' : 'Message'}</span>
+                <span className="text-[10px] font-medium text-gray-400">{announcementBanner.text.length}/180</span>
+              </span>
+              <input
+                type="text"
+                value={announcementBanner.text}
+                maxLength={180}
+                onChange={(event) => updateAnnouncementBanner({ text: event.target.value })}
+                className="block w-full rounded-xl border border-gray-200 bg-white p-3 text-xs font-semibold focus:border-black focus:ring-2 focus:ring-black"
+                placeholder={isKo ? '공지입니다' : 'Announcement'}
+              />
+            </label>
+
+            <label className="block space-y-2">
+              <span className="text-xs font-bold text-gray-700">{isKo ? '연결 링크 (선택)' : 'Link (optional)'}</span>
+              <input
+                type="url"
+                value={announcementBanner.url || ''}
+                onChange={(event) => updateAnnouncementBanner({ url: event.target.value })}
+                onBlur={(event) => {
+                  const normalized = normalizeExternalUrl(event.currentTarget.value);
+                  updateAnnouncementBanner({ url: normalized || '' });
+                }}
+                className="block w-full rounded-xl border border-gray-200 bg-white p-3 text-xs font-semibold focus:border-black focus:ring-2 focus:ring-black"
+                placeholder="https://example.com/news"
+              />
+            </label>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-2">
+                <span className="text-xs font-bold text-gray-700">{isKo ? '배경색' : 'Background'}</span>
+                <ColorPickerPopover
+                  label={isKo ? '공지 배너 배경색' : 'Notice background'}
+                  value={announcementBanner.backgroundColor}
+                  onChange={(backgroundColor) => updateAnnouncementBanner({ backgroundColor })}
+                  suggested={['#314D91', '#111827', '#7C3AED', '#DC2626', '#047857', '#FDE047']}
+                />
+              </div>
+              <div className="space-y-2">
+                <span className="text-xs font-bold text-gray-700">{isKo ? '글자색' : 'Text color'}</span>
+                <ColorPickerPopover
+                  label={isKo ? '공지 배너 글자색' : 'Notice text color'}
+                  value={announcementBanner.textColor}
+                  onChange={(textColor) => updateAnnouncementBanner({ textColor })}
+                  suggested={['#FFD1E8', '#FFFFFF', '#111827', '#FDE047', '#BFDBFE', '#D1FAE5']}
+                />
+              </div>
+            </div>
+
+            <label className="block space-y-2.5">
+              <span className="flex items-center justify-between gap-3 text-xs font-bold text-gray-700">
+                <span>{isKo ? '흐르는 속도' : 'Speed'}</span>
+                <output className="rounded-full bg-white px-2.5 py-1 text-[10px] font-black text-gray-600 shadow-sm ring-1 ring-black/5">
+                  {announcementDuration}{isKo ? '초' : 's'} · {announcementSpeedLabel}
+                </output>
+              </span>
+              <input
+                type="range"
+                min={ANNOUNCEMENT_BANNER_MIN_DURATION_SECONDS}
+                max={ANNOUNCEMENT_BANNER_MAX_DURATION_SECONDS}
+                step={1}
+                value={announcementDurationToSliderValue(announcementDuration)}
+                onChange={(event) => updateAnnouncementBanner({
+                  durationSeconds: announcementSliderValueToDuration(Number(event.target.value)),
+                })}
+                aria-label={isKo ? '공지 배너 흐르는 속도' : 'Announcement banner speed'}
+                aria-valuetext={`${announcementDuration}${isKo ? '초' : ' seconds'}, ${announcementSpeedLabel}`}
+                className="h-2 w-full cursor-pointer accent-black"
+              />
+              <span className="flex items-center justify-between text-[10px] font-semibold text-gray-400">
+                <span>{isKo ? '매우 느리게' : 'Very slow'}</span>
+                <span>{isKo ? '빠르게' : 'Fast'}</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <hr className="border-gray-100" />
+
         {/* 3. Title & Username & Bio */}
         <div className="space-y-6">
           <div className="grid grid-cols-1 items-center gap-3 sm:grid-cols-[150px_minmax(0,1fr)] sm:gap-8">
@@ -368,34 +547,144 @@ const ProfileEditor = () => {
           </div>
 
           <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-[150px_minmax(0,1fr)] sm:gap-8">
-            <label className="pt-3 text-sm font-bold text-gray-900">{isKo ? '이메일' : 'Email'}</label>
-            <div className="space-y-2">
-              <div className="flex justify-end items-center">
+            <label className="pt-3 text-sm font-bold text-gray-900">{isKo ? '프로필 연락처' : 'Profile contact'}</label>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-3">
+              <span className="text-[11px] text-gray-400">{isKo ? '프로필 상단에 표시' : 'Show near the profile header'}</span>
               <button
                 type="button"
                 role="switch"
-                aria-checked={profile.showEmail !== false}
-                aria-label={isKo ? '이메일 공개' : 'Show email'}
-                onClick={() => setProfile({ ...profile, showEmail: profile.showEmail === false })}
+                aria-checked={showProfileContact}
+                aria-label={isKo ? '프로필 연락처 공개' : 'Show profile contact'}
+                onClick={() => setProfile({ ...profile, showProfileContact: !showProfileContact })}
                 className={clsx(
                   "relative h-5 w-10 shrink-0 cursor-pointer rounded-full transition-colors",
-                  profile.showEmail !== false ? "bg-black" : "bg-gray-200"
+                  showProfileContact ? "bg-black" : "bg-gray-200"
                 )}
               >
                 <span className={clsx(
                   "absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform",
-                  profile.showEmail !== false && "translate-x-5"
+                  showProfileContact && "translate-x-5"
                 )} />
               </button>
             </div>
-            <input
-              type="email"
-              name="email"
-              value={profile.email || ''}
-              onChange={handleChange}
-              className="block w-full text-xs font-semibold p-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-black focus:border-black"
-              placeholder="contact@example.com"
-            />
+            <div className="grid grid-cols-2 gap-2 rounded-xl bg-gray-100 p-1">
+              {([
+                { value: 'email', ko: '이메일 복사', en: 'Copy email' },
+                { value: 'link', ko: '사이트 링크', en: 'Website link' },
+              ] as const).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={profileContactType === option.value}
+                  onClick={() => setProfile({ ...profile, profileContactType: option.value, showProfileContact: true })}
+                  className={clsx(
+                    'rounded-lg px-3 py-2.5 text-xs font-bold transition',
+                    profileContactType === option.value
+                      ? 'bg-white text-gray-950 shadow-sm ring-1 ring-black/5'
+                      : 'text-gray-500 hover:text-gray-800',
+                  )}
+                >
+                  {isKo ? option.ko : option.en}
+                </button>
+              ))}
+            </div>
+            {profileContactType === 'email' ? (
+              <input
+                type="email"
+                name="email"
+                value={profile.email || ''}
+                onChange={handleChange}
+                className="block w-full rounded-xl border border-gray-200 p-3 text-xs font-semibold focus:border-black focus:ring-2 focus:ring-black"
+                placeholder="contact@example.com"
+              />
+            ) : (
+              <div className="grid gap-2 sm:grid-cols-[minmax(0,0.8fr)_minmax(0,1.4fr)]">
+                <input
+                  type="text"
+                  name="profileContactLabel"
+                  value={profile.profileContactLabel || ''}
+                  onChange={handleChange}
+                  maxLength={40}
+                  className="block w-full rounded-xl border border-gray-200 p-3 text-xs font-semibold focus:border-black focus:ring-2 focus:ring-black"
+                  placeholder={isKo ? '표시 이름 (예: 공식 사이트)' : 'Label (e.g. Official site)'}
+                />
+                <input
+                  type="url"
+                  name="profileContactUrl"
+                  value={profile.profileContactUrl || ''}
+                  onChange={handleChange}
+                  onBlur={(event) => {
+                    const normalized = normalizeExternalUrl(event.currentTarget.value);
+                    if (normalized && normalized !== event.currentTarget.value) {
+                      setProfile({ ...useStore.getState().profile, profileContactUrl: normalized });
+                    }
+                  }}
+                  className="block w-full rounded-xl border border-gray-200 p-3 text-xs font-semibold focus:border-black focus:ring-2 focus:ring-black"
+                  placeholder="https://example.com"
+                />
+              </div>
+            )}
+            {profileContactType === 'link' && (
+              <p className="text-[11px] leading-4 text-gray-400">
+                {isKo ? '주소만 입력해도 https://가 자동으로 붙습니다.' : 'https:// is added automatically when needed.'}
+              </p>
+            )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-[150px_minmax(0,1fr)] sm:gap-8">
+            <div>
+              <h3 className="pt-3 text-sm font-bold text-gray-900">{isKo ? '프로필 SNS' : 'Profile social links'}</h3>
+              <p className="mt-1 text-[11px] leading-4 text-gray-400">
+                {isKo ? '소개 아래에 아이콘으로 표시됩니다.' : 'Shown as icons below your bio.'}
+              </p>
+            </div>
+            <div className="space-y-3 rounded-2xl border border-gray-200 bg-gray-50/70 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-xs font-bold text-gray-700">{isKo ? 'SNS 링크' : 'Social links'}</p>
+                <span className="text-[11px] font-semibold text-gray-400">
+                  {socialLinks.length}/{MAX_PROFILE_SOCIAL_LINKS}
+                </span>
+              </div>
+
+              {socialLinks.length > 0 && (
+                <div className="flex flex-wrap gap-2.5" aria-label={isKo ? '등록된 프로필 SNS' : 'Saved profile social links'}>
+                  {socialLinks.map((link) => {
+                    const Icon = getLinkIcon(link.platform);
+                    return (
+                      <button
+                        key={link.id}
+                        type="button"
+                        onClick={() => openSocialModal(link)}
+                        className="group relative flex h-12 w-12 cursor-pointer items-center justify-center rounded-full border border-gray-200 bg-white text-gray-800 shadow-xs transition hover:-translate-y-0.5 hover:border-black hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black focus-visible:ring-offset-2"
+                        aria-label={isKo ? `${link.platform} SNS 수정` : `Edit ${link.platform}`}
+                        title={link.platform}
+                      >
+                        <Icon className="h-5 w-5 object-contain" />
+                        <span className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full border-2 border-white bg-black text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
+                          <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {socialLinks.length < MAX_PROFILE_SOCIAL_LINKS ? (
+                <button
+                  type="button"
+                  onClick={() => openSocialModal()}
+                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-gray-300 bg-white px-4 py-3 text-xs font-bold text-gray-600 transition hover:border-black hover:text-black"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  {isKo ? 'SNS 추가' : 'Add social link'}
+                </button>
+              ) : (
+                <p className="text-[11px] font-medium text-gray-400">
+                  {isKo ? 'SNS는 최대 5개까지 등록할 수 있습니다.' : 'You can add up to 5 social links.'}
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -493,6 +782,14 @@ const ProfileEditor = () => {
         onApply={handleAvatarUpload}
       />
     )}
+
+    <SocialModal
+      isOpen={isSocialModalOpen}
+      onClose={closeSocialModal}
+      editingLink={editingSocialLink}
+      onSave={handleSaveSocial}
+      onDelete={removeSocialLink}
+    />
     </>
   );
 };

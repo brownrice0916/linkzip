@@ -78,3 +78,9 @@ export const formatCtr = (clicks: number, views: number) =>
 export const shouldRecordAnalytics = (
   hostname = typeof window !== 'undefined' ? window.location.hostname : '',
 ) => !LOCAL_HOSTNAMES.has(hostname.toLowerCase());
+
+export const shouldRecordAnalyticsForViewer = (
+  ownerUid: string,
+  viewerUid: string | null | undefined,
+  hostname = typeof window !== 'undefined' ? window.location.hostname : '',
+) => shouldRecordAnalytics(hostname) && viewerUid !== ownerUid;

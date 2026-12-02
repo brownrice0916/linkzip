@@ -1,5 +1,10 @@
 const stripAt = (value: string) => value.replace(/^@+/, '');
 
+export const MAX_PROFILE_SOCIAL_LINKS = 5;
+
+export const limitProfileSocialLinks = <T>(links: readonly T[]): T[] =>
+  links.slice(0, MAX_PROFILE_SOCIAL_LINKS);
+
 export const normalizeSocialPlatform = (platform: string) =>
   platform.trim().toLowerCase().replace(/[\s_-]+/g, '');
 

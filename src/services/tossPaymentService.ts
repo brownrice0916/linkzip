@@ -1,6 +1,5 @@
 import { ANONYMOUS, loadTossPayments } from '@tosspayments/tosspayments-sdk';
 
-const DEVELOPMENT_TOSS_CLIENT_KEY = 'test_ck_ex6BJGQOVDxl0a9zMvDOVW4w2zNb';
 const PENDING_TOSS_PAYMENT_KEY = 'linkzip_pending_toss_payment';
 
 export interface PendingTossPayment {
@@ -29,19 +28,81 @@ export function clearPendingTossPayment(orderId?: string): void {
   window.localStorage.removeItem(PENDING_TOSS_PAYMENT_KEY);
 }
 
+const PRODUCTION_ORIGINS = new Set(['https://linkzip.kr', 'https://www.linkzip.kr']);
+
+export function isTossClientKeyAllowed(
+  key: string,
+  origin: string,
+  options: { allowProductionTestKey?: boolean } = {},
+): boolean {
+  const normalized = key.trim();
+  let hostname = '';
+  try {
+    hostname = new URL(origin).hostname;
+  } catch {
+    return false;
+  }
+  const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1';
+  if (isLoopback) return normalized.startsWith('test_');
+  if (PRODUCTION_ORIGINS.has(origin)) {
+    return normalized.startsWith('live_')
+      || (options.allowProductionTestKey === true && normalized.startsWith('test_'));
+  }
+  return false;
+}
+
+export function isTossBillingReviewModeFor(key: string, origin: string, enabled: boolean): boolean {
+  return enabled && PRODUCTION_ORIGINS.has(origin) && key.trim().startsWith('test_');
+}
+
+export function shouldEnableTossBillingReviewMode(key: string, explicitlyEnabled: boolean): boolean {
+  // A production build that contains a Toss test billing key must remain in
+  // non-charging review mode. This survives ordinary rebuilds and turns off
+  // automatically as soon as the contract-complete live key is configured.
+  return explicitlyEnabled || key.trim().startsWith('test_');
+}
+
+const billingReviewModeEnabled = (key: string) => shouldEnableTossBillingReviewMode(
+  key,
+  import.meta.env.VITE_TOSS_BILLING_REVIEW_MODE === 'true',
+);
+
+export function isTossBillingReviewMode(): boolean {
+  const configuredKey = import.meta.env.VITE_TOSS_BILLING_CLIENT_KEY?.trim();
+  return Boolean(configuredKey && isTossBillingReviewModeFor(configuredKey, currentOrigin(), billingReviewModeEnabled(configuredKey)));
+}
+
+const currentOrigin = () => typeof window === 'undefined' ? '' : window.location.origin;
+
 export function isTossPaymentAvailable(): boolean {
-  return Boolean(import.meta.env.VITE_TOSS_CLIENT_KEY?.trim()) || import.meta.env.DEV;
+  const configuredKey = import.meta.env.VITE_TOSS_CLIENT_KEY?.trim();
+  if (configuredKey) return isTossClientKeyAllowed(configuredKey, currentOrigin());
+  return false;
+}
+
+export function isTossBillingAvailable(): boolean {
+  const configuredKey = import.meta.env.VITE_TOSS_BILLING_CLIENT_KEY?.trim();
+  if (configuredKey) return isTossClientKeyAllowed(configuredKey, currentOrigin(), {
+    allowProductionTestKey: billingReviewModeEnabled(configuredKey),
+  });
+  return false;
 }
 
 function getTossClientKey(): string {
   const configuredKey = import.meta.env.VITE_TOSS_CLIENT_KEY?.trim();
-  if (configuredKey) return configuredKey;
-
-  // 로컬 개발 편의를 위한 테스트 키는 개발 빌드에서만 허용한다.
-  // 운영 환경에서 테스트 결제가 조용히 실행되는 것보다 명확히 중단하는 편이 안전하다.
-  if (import.meta.env.DEV) return DEVELOPMENT_TOSS_CLIENT_KEY;
+  if (configuredKey && isTossClientKeyAllowed(configuredKey, currentOrigin())) return configuredKey;
+  if (configuredKey) throw new Error('현재 사이트 환경과 결제 키가 일치하지 않습니다.');
 
   throw new Error('결제 설정이 완료되지 않았습니다. 잠시 후 다시 시도해 주세요.');
+}
+
+function getTossBillingClientKey(): string {
+  const configuredKey = import.meta.env.VITE_TOSS_BILLING_CLIENT_KEY?.trim();
+  if (configuredKey && isTossClientKeyAllowed(configuredKey, currentOrigin(), {
+    allowProductionTestKey: billingReviewModeEnabled(configuredKey),
+  })) return configuredKey;
+  if (configuredKey) throw new Error('현재 사이트 환경과 자동결제 키가 일치하지 않습니다.');
+  throw new Error('자동결제 설정이 완료되지 않았습니다. 잠시 후 다시 시도해 주세요.');
 }
 
 export interface TossPaymentRequest {
@@ -53,6 +114,30 @@ export interface TossPaymentRequest {
   customerMobilePhone?: string;
   targetUsername?: string;
   paymentKind?: 'sales' | 'donation' | 'membership';
+}
+
+export interface TossBillingAuthRequest {
+  customerKey: string;
+  customerName: string;
+  customerEmail?: string;
+  reviewMode?: boolean;
+}
+
+export async function requestTossBillingAuth(request: TossBillingAuthRequest): Promise<void> {
+  const tossPayments = await loadTossPayments(getTossBillingClientKey());
+  const payment = tossPayments.payment({ customerKey: request.customerKey });
+  const reviewQuery = request.reviewMode ? '?review=1' : '';
+  await payment.requestBillingAuth({
+    method: 'CARD',
+    successUrl: `${window.location.origin}/payment/plan/billing/success${reviewQuery}`,
+    failUrl: `${window.location.origin}/payment/plan/billing/fail${reviewQuery}`,
+    customerName: request.customerName,
+    customerEmail: request.customerEmail || undefined,
+    // The customer key is created on the server immediately before this call.
+    // Opening in the current tab keeps the checkout reliable after that async
+    // boundary and avoids iframe/popup restrictions in stricter browsers.
+    windowTarget: 'self',
+  });
 }
 
 export async function requestTossPayment(request: TossPaymentRequest): Promise<void> {
@@ -82,6 +167,7 @@ export async function requestTossPayment(request: TossPaymentRequest): Promise<v
     customerName: request.customerName,
     customerEmail: request.customerEmail || undefined,
     customerMobilePhone: request.customerMobilePhone?.replace(/\D/g, '') || undefined,
+    windowTarget: 'self',
     card: {
       useEscrow: false,
       flowMode: 'DEFAULT',

@@ -8,6 +8,7 @@ import {
   normalizeAnalyticsDateRange,
   sliceAnalyticsPage,
   shouldRecordAnalytics,
+  shouldRecordAnalyticsForViewer,
   sumAnalytics,
   sumLinkClicks,
 } from '../src/domain/analytics.ts';
@@ -22,6 +23,13 @@ test('does not record analytics on local development hosts', () => {
 test('records analytics on production hosts', () => {
   assert.equal(shouldRecordAnalytics('linkzip.kr'), true);
   assert.equal(shouldRecordAnalytics('www.linkzip.kr'), true);
+});
+
+test('does not record the profile owner as a view or click on any signed-in device', () => {
+  assert.equal(shouldRecordAnalyticsForViewer('owner-uid', 'owner-uid', 'linkzip.kr'), false);
+  assert.equal(shouldRecordAnalyticsForViewer('owner-uid', 'visitor-uid', 'linkzip.kr'), true);
+  assert.equal(shouldRecordAnalyticsForViewer('owner-uid', null, 'linkzip.kr'), true);
+  assert.equal(shouldRecordAnalyticsForViewer('owner-uid', 'owner-uid', 'localhost'), false);
 });
 
 const history = [

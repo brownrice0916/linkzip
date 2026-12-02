@@ -1,6 +1,7 @@
 import { BETA_INVITE_SESSION_KEY } from '../services/betaAccessService';
 
 export const LOGIN_INTENT_SESSION_KEY = 'linkzip_login_intent';
+export const SIGNUP_INTENT_SESSION_KEY = 'linkzip_signup_intent';
 
 // App unmounts the router (and therefore Landing) while it bootstraps auth, so
 // a sign-in failure raised during that window has nowhere to render: the event
@@ -44,6 +45,7 @@ export const clearParkedAuthError = () => {
 // return: falling back to the marketing root would strand a user who just
 // signed in. /login re-resolves the account and forwards to the workspace.
 export const authFlowReturnPath = () => {
-  if (sessionStorage.getItem(BETA_INVITE_SESSION_KEY)) return '/signup';
+  if (sessionStorage.getItem(SIGNUP_INTENT_SESSION_KEY) === '1'
+    || sessionStorage.getItem(BETA_INVITE_SESSION_KEY)) return '/signup';
   return '/login';
 };

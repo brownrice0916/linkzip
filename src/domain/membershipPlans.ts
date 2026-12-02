@@ -77,11 +77,11 @@ export const PLAN_ENTITLEMENTS: Record<MembershipPlan, PlanEntitlements> = {
     maxProductsPerProfile: null,
     maxCustomerRecords: 20,
     analyticsDays: 7,
-    maxInstagramRules: null,
-    maxInstagramDeliveriesPerMonth: null,
+    maxInstagramRules: 1,
+    maxInstagramDeliveriesPerMonth: 100,
     maxPageStickers: 10,
     maxAnimatedStickers: 0,
-    canUseCustomerForms: false,
+    canUseCustomerForms: true,
     canExportCustomerData: false,
     canHideBranding: false,
     canUseAdvancedDesign: false,
@@ -89,16 +89,16 @@ export const PLAN_ENTITLEMENTS: Record<MembershipPlan, PlanEntitlements> = {
     salesFeePercent: 5,
   },
   standard: {
-    maxProfiles: 3,
+    maxProfiles: 1,
     maxBlocksPerProfile: null,
     maxSharedFileBlocks: 5,
     maxSharedFileBytes: 20 * MB,
     maxSharedFileDownloadsPerDay: 100,
     maxProductsPerProfile: null,
-    maxCustomerRecords: 1_000,
-    analyticsDays: 90,
-    maxInstagramRules: null,
-    maxInstagramDeliveriesPerMonth: null,
+    maxCustomerRecords: 200,
+    analyticsDays: 30,
+    maxInstagramRules: 5,
+    maxInstagramDeliveriesPerMonth: 500,
     maxPageStickers: 10,
     maxAnimatedStickers: 3,
     canUseCustomerForms: true,
@@ -109,16 +109,16 @@ export const PLAN_ENTITLEMENTS: Record<MembershipPlan, PlanEntitlements> = {
     salesFeePercent: 2,
   },
   premium: {
-    maxProfiles: 5,
+    maxProfiles: 3,
     maxBlocksPerProfile: null,
     maxSharedFileBlocks: 20,
     maxSharedFileBytes: 100 * MB,
     maxSharedFileDownloadsPerDay: 500,
     maxProductsPerProfile: null,
-    maxCustomerRecords: 10_000,
-    analyticsDays: null,
-    maxInstagramRules: null,
-    maxInstagramDeliveriesPerMonth: null,
+    maxCustomerRecords: 1_000,
+    analyticsDays: 90,
+    maxInstagramRules: 100,
+    maxInstagramDeliveriesPerMonth: 2_000,
     maxPageStickers: 15,
     maxAnimatedStickers: 5,
     canUseCustomerForms: true,
@@ -133,8 +133,8 @@ export const PLAN_ENTITLEMENTS: Record<MembershipPlan, PlanEntitlements> = {
 export const MEMBERSHIP_PLANS: MembershipPlanDefinition[] = [
   {
     id: 'basic',
-    name: 'Basic',
-    nameKo: '베이직',
+    name: 'Free',
+    nameKo: '무료',
     monthlyPrice: 0,
     salesFeePercent: 5,
     description: 'A simple profile for essential links.',
@@ -143,53 +143,51 @@ export const MEMBERSHIP_PLANS: MembershipPlanDefinition[] = [
       '1 profile',
       '1 file block · 5 MB per file',
       '20 file downloads per day',
-      '5% product sales fee (PG fee separate)',
       '7-day analytics',
       'Basic themes and design',
       'Button design and stickers',
-      'Free Instagram DM automation',
+      '1 Instagram DM rule · 100 sends/month',
+      'Customer form · 20 stored leads',
     ],
     featuresKo: [
       '프로필 1개',
       '파일 블록 1개 · 파일당 5MB',
       '파일 다운로드 일 20회',
-      '상품 판매 수수료 5% · PG 수수료 별도',
       '최근 7일 기본 통계',
       '기본 테마 및 디자인',
       '버튼 디자인 및 스티커',
-      '인스타그램 DM 자동화 무료 제공',
+      '인스타그램 DM 규칙 1개 · 월 100건',
+      '고객 정보 수집 · 최대 20건 보관',
     ],
     accent: 'slate',
   },
   {
     id: 'standard',
-    name: 'Standard',
-    nameKo: '스탠다드',
-    monthlyPrice: 3900,
+    name: 'Creator',
+    nameKo: '크리에이터',
+    monthlyPrice: 1900,
     salesFeePercent: 2,
-    description: 'All content blocks and advanced customization.',
-    descriptionKo: '콘텐츠와 디자인 기능을 충분히 활용하는 플랜',
+    description: 'Automate conversations and turn visitors into an owned audience.',
+    descriptionKo: '자동 DM과 고객 수집으로 팔로워를 내 고객으로 만드는 플랜',
     features: [
-      'Up to 3 profiles',
+      '1 profile',
       '5 file blocks · 20 MB per file',
       '100 file downloads per day',
-      '2% product sales fee (PG fee separate)',
-      'Customer forms · up to 1,000 records',
+      'Customer forms · up to 200 records',
       'Customer data CSV export',
-      '90-day detailed analytics',
-      'Free Instagram DM automation',
+      '30-day detailed analytics',
+      '5 Instagram DM rules · 500 sends/month',
       'Advanced themes and detailed design',
       'Remove LinkZip branding',
     ],
     featuresKo: [
-      '프로필 최대 3개',
+      '프로필 1개',
       '파일 블록 5개 · 파일당 20MB',
       '파일 다운로드 일 100회',
-      '상품 판매 수수료 2% · PG 수수료 별도',
-      '고객 정보 수집 · 최대 1,000건 보관',
+      '고객 정보 수집 · 최대 200건 보관',
       '고객 데이터 CSV 내보내기',
-      '최근 90일 상세 통계',
-      '인스타그램 DM 자동화 무료 제공',
+      '최근 30일 상세 통계',
+      '인스타그램 DM 규칙 5개 · 월 500건',
       '고급 테마 및 세부 디자인',
       'LinkZip 브랜딩 제거',
     ],
@@ -198,33 +196,31 @@ export const MEMBERSHIP_PLANS: MembershipPlanDefinition[] = [
   },
   {
     id: 'premium',
-    name: 'Premium',
-    nameKo: '프리미엄',
-    monthlyPrice: 9900,
+    name: 'Business',
+    nameKo: '비즈니스',
+    monthlyPrice: 5900,
     salesFeePercent: 0,
-    description: 'Sales, automation, and audience tools for business.',
-    descriptionKo: '판매·자동화·고객 관리까지 필요한 비즈니스 플랜',
+    description: 'Scale campaigns with higher automation limits and deeper insights.',
+    descriptionKo: '더 많은 자동화와 상세 성과 분석이 필요한 성장형 비즈니스 플랜',
     features: [
-      'Up to 5 profiles',
+      'Up to 3 profiles',
       '20 file blocks · 100 MB per file',
       '500 file downloads per day',
-      '0% product sales fee (PG fee separate)',
-      'Customer forms · up to 10,000 records',
+      'Customer forms · up to 1,000 records',
       'Customer data CSV export',
-      'All-time analytics',
-      'Free Instagram DM automation',
+      '90-day detailed analytics',
+      '100 Instagram DM rules · 2,000 sends/month',
       'Advanced themes and detailed design',
       'Remove LinkZip branding',
     ],
     featuresKo: [
-      '프로필 최대 5개',
+      '프로필 최대 3개',
       '파일 블록 20개 · 파일당 100MB',
       '파일 다운로드 일 500회',
-      '상품 판매 수수료 0% · PG 수수료 별도',
-      '고객 정보 수집 · 최대 10,000건 보관',
+      '고객 정보 수집 · 최대 1,000건 보관',
       '고객 데이터 CSV 내보내기',
-      '전체 기간 상세 통계',
-      '인스타그램 DM 자동화 무료 제공',
+      '최근 90일 상세 통계',
+      '인스타그램 DM 규칙 100개 · 월 2,000건',
       '고급 테마 및 세부 디자인',
       'LinkZip 브랜딩 제거',
     ],
@@ -322,7 +318,7 @@ export const validateWorkspacesForPlan = (
 ): string | null => {
   const limits = PLAN_ENTITLEMENTS[plan];
   if (workspaces.length > limits.maxProfiles && workspaces.length > previousWorkspaces.length) {
-    return `${plan === 'basic' ? '베이직' : plan === 'standard' ? '스탠다드' : '프리미엄'} 플랜은 프로필을 최대 ${limits.maxProfiles}개까지 저장할 수 있습니다.`;
+    return `${plan === 'basic' ? '무료' : plan === 'standard' ? '크리에이터' : '비즈니스'} 플랜은 프로필을 최대 ${limits.maxProfiles}개까지 저장할 수 있습니다.`;
   }
   for (let index = 0; index < workspaces.length; index += 1) {
     const workspace = workspaces[index];
@@ -338,7 +334,7 @@ export const validateWorkspacesForPlan = (
     if (limits.maxBlocksPerProfile !== null && usage.blocks > limits.maxBlocksPerProfile && usage.blocks > previousUsage.blocks) return `프로필당 블록은 최대 ${limits.maxBlocksPerProfile}개까지 저장할 수 있습니다.`;
     if (usage.sharedFileBlocks > limits.maxSharedFileBlocks && usage.sharedFileBlocks > previousUsage.sharedFileBlocks) return `현재 플랜에서는 파일 공유 블록을 프로필당 최대 ${limits.maxSharedFileBlocks}개까지 사용할 수 있습니다.`;
     if (limits.maxProductsPerProfile !== null && usage.products > limits.maxProductsPerProfile && usage.products > previousUsage.products) return `현재 플랜에서는 프로필당 상품을 최대 ${limits.maxProductsPerProfile}개까지 등록할 수 있습니다.`;
-    if (!limits.canUseCustomerForms && usage.customerForms > previousUsage.customerForms) return '고객 정보 수집 블록은 스탠다드 플랜부터 사용할 수 있습니다.';
+    if (!limits.canUseCustomerForms && usage.customerForms > previousUsage.customerForms) return '고객 정보 수집 블록은 크리에이터 플랜부터 사용할 수 있습니다.';
     if (currentStickers.length > limits.maxPageStickers && currentStickers.length > previousStickers.length) {
       return `현재 플랜에서는 프로필당 스티커를 최대 ${limits.maxPageStickers}개까지 저장할 수 있습니다.`;
     }
@@ -348,25 +344,25 @@ export const validateWorkspacesForPlan = (
     if (!limits.canUseAdvancedDesign
       && isAdvancedTheme(workspace.templateType, workspace.templateValue)
       && (workspace.templateType !== previousWorkspace.templateType || workspace.templateValue !== previousWorkspace.templateValue)) {
-      return '고급 테마는 스탠다드 플랜부터 저장할 수 있습니다.';
+      return '고급 테마는 크리에이터 플랜부터 저장할 수 있습니다.';
     }
     if (!limits.canUseAdvancedDesign
       && isAdvancedProfileLayout(workspace.profile?.profileLayout)
       && workspace.profile?.profileLayout !== previousWorkspace.profile?.profileLayout) {
-      return '히어로·배너 레이아웃은 스탠다드 플랜부터 저장할 수 있습니다.';
+      return '히어로·배너 레이아웃은 크리에이터 플랜부터 저장할 수 있습니다.';
     }
     if (!limits.canUseAdvancedDesign) {
       if (workspace.design?.backgroundStyle === 'pattern'
         && workspace.design.backgroundStyle !== previousWorkspace.design?.backgroundStyle) {
-        return '벽지 배경은 스탠다드 플랜부터 저장할 수 있습니다.';
+        return '벽지 배경은 크리에이터 플랜부터 저장할 수 있습니다.';
       }
       if (workspace.design?.backgroundImageUrl
         && workspace.design.backgroundImageUrl !== previousWorkspace.design?.backgroundImageUrl) {
-        return '직접 업로드한 배경 이미지는 스탠다드 플랜부터 저장할 수 있습니다.';
+        return '직접 업로드한 배경 이미지는 크리에이터 플랜부터 저장할 수 있습니다.';
       }
       if (workspace.design?.backgroundVideoUrl
         && workspace.design.backgroundVideoUrl !== previousWorkspace.design?.backgroundVideoUrl) {
-        return '배경 영상은 스탠다드 플랜부터 저장할 수 있습니다.';
+        return '배경 영상은 크리에이터 플랜부터 저장할 수 있습니다.';
       }
       const premiumFontChanged = (
         isPremiumDesignFont(workspace.design?.fontFamily)
@@ -375,7 +371,7 @@ export const validateWorkspacesForPlan = (
         isPremiumDesignFont(workspace.design?.titleFontFamily)
         && workspace.design?.titleFontFamily !== previousWorkspace.design?.titleFontFamily
       );
-      if (premiumFontChanged) return '고급 글꼴은 스탠다드 플랜부터 저장할 수 있습니다.';
+      if (premiumFontChanged) return '고급 글꼴은 크리에이터 플랜부터 저장할 수 있습니다.';
     }
     if (!limits.canUseAnimatedStickers) {
       const countAnimated = (candidate: EntitlementWorkspace) => (candidate.design?.stickers || [])
@@ -387,7 +383,7 @@ export const validateWorkspacesForPlan = (
       const currentAnimated = countAnimated(workspace);
       const previousAnimated = countAnimated(previousWorkspace);
       if (Object.entries(currentAnimated).some(([value, count]) => count > (previousAnimated[value] || 0))) {
-        return '움직이는 스티커는 스탠다드 플랜부터 저장할 수 있습니다.';
+        return '움직이는 스티커는 크리에이터 플랜부터 저장할 수 있습니다.';
       }
     }
   }

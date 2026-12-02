@@ -34,12 +34,14 @@ test('sales type defaults to physical product for legacy blocks', () => {
   assert.equal(result[0]?.salesType, 'product');
 });
 
-test('an enabled standalone shop does not reuse products from sales blocks', () => {
+test('an approved standalone shop excludes legacy physical products and sales blocks', () => {
   const profile: UserProfile = {
     name: '샵 주인', username: 'owner', bio: '', avatarUrl: '',
     storefront: {
       enabled: true,
       name: '독립 샵',
+      checkoutAvailability: 'internal',
+      sellerVerificationStatus: 'approved',
       products: [{ id: 'shop-item', name: '샵 상품', price: 5000, imageUrl: 'shop.png' }],
     },
   };
@@ -49,8 +51,7 @@ test('an enabled standalone shop does not reuse products from sales blocks', () 
   }];
 
   const result = getProfileStorefrontProducts(profile, links);
-  assert.deepEqual(result.map((item) => item.product.name), ['샵 상품']);
-  assert.equal(result[0]?.image, 'shop.png');
+  assert.deepEqual(result, []);
 });
 
 test('standalone shop keeps the selected digital product type', () => {
@@ -59,6 +60,8 @@ test('standalone shop keeps the selected digital product type', () => {
     storefront: {
       enabled: true,
       sellerType: 'individual_creator',
+      checkoutAvailability: 'internal',
+      sellerVerificationStatus: 'approved',
       products: [{
         id: 'pdf',
         name: 'PDF',
@@ -78,6 +81,39 @@ test('standalone shop keeps the selected digital product type', () => {
   assert.equal(item?.product.fileName, 'guide.pdf');
   assert.equal(item?.product.discountPrice, 800);
   assert.equal(item?.product.orderNote, '구매 후 다운로드하세요.');
+});
+
+test('standalone shop hides products explicitly marked private', () => {
+  const profile: UserProfile = {
+    name: '판매자', username: 'seller', bio: '', avatarUrl: '',
+    storefront: {
+      enabled: true,
+      name: '테스트 스토어',
+      checkoutAvailability: 'internal',
+      sellerVerificationStatus: 'approved',
+      products: [
+        { id: 'visible', name: '공개 상품', price: 1000, enabled: true, productType: 'digital_file' },
+        { id: 'private', name: '비공개 상품', price: 2000, enabled: false, productType: 'digital_file' },
+      ],
+    },
+  };
+
+  assert.deepEqual(getProfileStorefrontProducts(profile, []).map((item) => item.product.name), ['공개 상품']);
+});
+
+test('standalone shop remains closed until creator sales information is approved', () => {
+  const profile: UserProfile = {
+    name: '승인 대기', username: 'waiting', bio: '', avatarUrl: '',
+    storefront: {
+      enabled: true,
+      name: '승인 대기 스토어',
+      checkoutAvailability: 'external_only',
+      sellerVerificationStatus: 'pending',
+      products: [{ id: 'pdf', name: 'PDF', price: 1000, enabled: true, productType: 'digital_file' }],
+    },
+  };
+
+  assert.deepEqual(getProfileStorefrontProducts(profile, []), []);
 });
 
 test('profile sales blocks stay separate when no standalone shop exists', () => {

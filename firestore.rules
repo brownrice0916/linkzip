@@ -57,7 +57,8 @@ service cloud.firestore {
         'membershipPlan', 'membershipBillingCycle', 'membershipPeriodStartedAt',
         'membershipPeriodEndsAt', 'membershipPaymentProvider', 'membershipUpdatedAt',
         'membershipPaidAmount', 'membershipLastOrderNumber', 'membershipGrant',
-        'membershipGrantedAt', 'sellerVerification'
+        'membershipGrantedAt', 'membershipSubscriptionStatus',
+        'membershipNextBillingAt', 'sellerVerification'
       ]);
     }
 
@@ -74,6 +75,36 @@ service cloud.firestore {
       return signedIn()
         && exists(/databases/$(database)/documents/usernames/$(username))
         && get(/databases/$(database)/documents/usernames/$(username)).data.uid == request.auth.uid;
+    }
+
+    function validSalesOrderPaymentTransition() {
+      return request.resource.data.status == resource.data.status
+        || (resource.data.status == 'pending' && request.resource.data.status == 'cancelled')
+        || (resource.data.status == 'cancelled' && request.resource.data.status == 'pending');
+    }
+
+    function validSalesOrderFulfillmentTransition() {
+      let before = resource.data.get('fulfillmentStatus', 'payment_pending');
+      let after = request.resource.data.get('fulfillmentStatus', 'payment_pending');
+      return before == after
+        || (request.resource.data.status == 'paid' && resource.data.get('salesType', 'product') == 'product' && (
+          (before == 'payment_pending' && after == 'preparing')
+          || (before == 'preparing' && after == 'shipping')
+          || (before == 'shipping' && after == 'delivered')
+        ));
+    }
+
+    function validAfterSalesTransition() {
+      let before = resource.data.get('afterSalesStatus', 'none');
+      let after = request.resource.data.get('afterSalesStatus', 'none');
+      return before == after
+        || (before == 'none' && after in ['exchange_requested', 'return_requested', 'refund_requested'])
+        || (before == 'exchange_requested' && after in ['exchange_processing', 'none'])
+        || (before == 'exchange_processing' && after == 'exchange_completed')
+        || (before == 'return_requested' && after in ['return_processing', 'none'])
+        || (before == 'return_processing' && after == 'return_completed')
+        || (before == 'refund_requested' && after in ['refund_processing', 'none'])
+        || (before == 'refund_processing' && after == 'refund_completed');
     }
 
     function validGuestbookPasswordEdit(entryId) {
@@ -108,7 +139,8 @@ service cloud.firestore {
           'membershipPlan', 'membershipBillingCycle', 'membershipPeriodStartedAt',
           'membershipPeriodEndsAt', 'membershipPaymentProvider', 'membershipUpdatedAt',
           'membershipPaidAmount', 'membershipLastOrderNumber', 'membershipGrant',
-          'membershipGrantedAt', 'sellerVerification'
+          'membershipGrantedAt', 'membershipSubscriptionStatus',
+          'membershipNextBillingAt', 'sellerVerification'
         ])
         && validProfileWorkspaceCount(uid);
       allow update: if isOwner(uid) && hasBetaAccess()
@@ -134,16 +166,31 @@ service cloud.firestore {
         allow read, delete: if isOwner(uid);
         allow update: if isOwner(uid)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'fulfillmentStatus', 'carrier', 'trackingNumber'
+            'status', 'fulfillmentStatus', 'carrier', 'trackingNumber',
+            'afterSalesStatus', 'afterSalesRequest', 'statusHistory', 'sellerMemo',
+            'shippedAt', 'deliveredAt', 'updatedAt'
           ])
           && request.resource.data.status in ['pending', 'paid', 'cancelled']
+          && validSalesOrderPaymentTransition()
           && request.resource.data.get('fulfillmentStatus', 'payment_pending') in [
             'payment_pending', 'preparing', 'shipping', 'delivered'
           ]
+          && validSalesOrderFulfillmentTransition()
+          && request.resource.data.get('afterSalesStatus', 'none') in [
+            'none', 'exchange_requested', 'exchange_processing', 'exchange_completed',
+            'return_requested', 'return_processing', 'return_completed',
+            'refund_requested', 'refund_processing', 'refund_completed'
+          ]
+          && validAfterSalesTransition()
           && request.resource.data.get('carrier', '') is string
           && request.resource.data.get('carrier', '').size() <= 30
           && request.resource.data.get('trackingNumber', '') is string
-          && request.resource.data.get('trackingNumber', '').size() <= 50;
+          && request.resource.data.get('trackingNumber', '').size() <= 50
+          && request.resource.data.get('sellerMemo', '') is string
+          && request.resource.data.get('sellerMemo', '').size() <= 1000
+          && request.resource.data.get('statusHistory', []) is list
+          && request.resource.data.get('statusHistory', []).size() <= 100
+          && request.resource.data.get('afterSalesRequest', {}) is map;
       }
 
       match /donations/{donationId} {
@@ -166,11 +213,14 @@ service cloud.firestore {
       allow create: if signedIn()
         && request.resource.data.ownerUid == request.auth.uid
         && hasBetaAccess()
+        && request.resource.data.get('profile', {}).get('storefront', {}).get('checkoutAvailability', 'external_only') != 'internal'
         && !request.resource.data.keys().hasAny(['planPaused', 'forceWatermark']);
       allow update: if signedIn()
         && resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == request.auth.uid
         && hasBetaAccess()
+        && request.resource.data.get('profile', {}).get('storefront', {}).get('checkoutAvailability', 'external_only')
+          == resource.data.get('profile', {}).get('storefront', {}).get('checkoutAvailability', 'external_only')
         && request.resource.data.get('planPaused', false) == resource.data.get('planPaused', false)
         && request.resource.data.get('forceWatermark', false) == resource.data.get('forceWatermark', false);
       allow delete: if signedIn()

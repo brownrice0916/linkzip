@@ -27,6 +27,25 @@
 .linkzip-text-scale .text-sm { font-size: 0.875em; }
 .linkzip-text-scale .text-xs { font-size: 0.75em; }
 
+/* Page-wide text weight stays opt-in so existing profiles preserve the visual
+   hierarchy of their current theme. A per-link custom property keeps an
+   explicitly styled link authoritative for all of its nested labels. */
+.linkzip-text-weight {
+  font-weight: var(--linkzip-text-weight);
+}
+.linkzip-text-weight .font-thin,
+.linkzip-text-weight .font-extralight,
+.linkzip-text-weight .font-light,
+.linkzip-text-weight .font-normal,
+.linkzip-text-weight .font-medium,
+.linkzip-text-weight .font-semibold,
+.linkzip-text-weight .font-bold,
+.linkzip-text-weight .font-extrabold,
+.linkzip-text-weight .font-black,
+.linkzip-text-weight :is(strong, b) {
+  font-weight: var(--linkzip-link-text-weight, var(--linkzip-text-weight));
+}
+
 .linkzip-background-video { z-index: 0; }
 .linkzip-background-video ~ :not(.linkzip-page-sticker):not(.absolute) { position: relative; z-index: 1; }
 .linkzip-background-video ~ .linkzip-page-sticker { position: absolute; z-index: 40; }
@@ -829,7 +848,7 @@
     transition: transform 180ms ease, opacity 180ms ease;
   }
 
-  /* Links, analytics, and audience use the entire mobile editor viewport.
+  /* Links, analytics, Instagram DM, and audience use the entire mobile editor viewport.
      Preview remains available only from the explicit Preview action. */
   .linkzip-admin.mobile-standalone-page.mobile-editor-open .admin-live-preview {
     display: none;
@@ -1274,7 +1293,8 @@
 
   .linkzip-admin .mobile-tab-dock button {
     display: flex;
-    min-width: 52px;
+    min-width: 0;
+    flex: 1;
     flex-direction: column;
     align-items: center;
     gap: 3px;
@@ -1460,6 +1480,19 @@
 
   .linkzip-admin .admin-mobile-bottom-nav {
     display: flex;
+  }
+
+  .linkzip-admin .admin-mobile-bottom-nav button {
+    min-width: 0;
+    flex: 1;
+    padding-inline: 2px;
+  }
+
+  .linkzip-admin .admin-mobile-bottom-nav button span {
+    overflow: hidden;
+    max-width: 100%;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .linkzip-admin .admin-editor-canvas input,
@@ -1663,3 +1696,74 @@
 .thumbnail-crop-handle-ne::after { bottom: 2px; left: 2px; border-width: 3px 3px 0 0; }
 .thumbnail-crop-handle-sw::after { top: 2px; right: 2px; border-width: 0 0 3px 3px; }
 .thumbnail-crop-handle-se::after { top: 2px; left: 2px; border-width: 0 3px 3px 0; }
+
+@keyframes linkzip-announcement-scroll {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+
+.linkzip-announcement-track {
+  display: flex;
+  width: max-content;
+  flex: none;
+  align-items: center;
+  animation: linkzip-announcement-scroll var(--linkzip-announcement-duration, 16s) linear infinite;
+  will-change: transform;
+}
+
+.linkzip-announcement-group {
+  display: flex;
+  min-width: 480px;
+  flex: none;
+  align-items: center;
+}
+
+.linkzip-announcement-copy {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding-inline: 18px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.01em;
+}
+
+.linkzip-announcement-separator {
+  margin-left: 36px;
+  font-size: 9px;
+  opacity: 0.72;
+}
+
+.linkzip-announcement-static {
+  display: none;
+}
+
+.linkzip-announcement-link:hover .linkzip-announcement-track,
+.linkzip-announcement-link:focus-visible .linkzip-announcement-track {
+  animation-play-state: paused;
+}
+
+.linkzip-announcement-link:focus-visible .linkzip-announcement-shell {
+  box-shadow: inset 0 0 0 3px currentColor;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .linkzip-announcement-track {
+    display: none;
+  }
+
+  .linkzip-announcement-static {
+    display: block;
+    width: 100%;
+    overflow: hidden;
+    padding-inline: 18px;
+    text-align: center;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+  }
+}

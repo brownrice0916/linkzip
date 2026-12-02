@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseTossPaymentCallback } from '../src/domain/paymentCallback.ts';
+import { parseTossPaymentCallback, redactTossCallbackUrl } from '../src/domain/paymentCallback.ts';
 
 const params = (values: Record<string, string>) => new URLSearchParams(values);
 
@@ -32,4 +32,9 @@ test('rejects missing, fractional, non-positive, and unsafe amounts', () => {
   for (const amount of ['', '0', '-1', '1.5', '9007199254740992', '12won']) {
     assert.equal(parseTossPaymentCallback(params({...base, amount}), 'sales'), null);
   }
+});
+
+test('removes Toss callback credentials while preserving navigation context', () => {
+  assert.equal(redactTossCallbackUrl('https://linkzip.kr/payment/success?paymentKey=secret&orderId=LZ-1&amount=1000&profile=grain'), '/payment/success?profile=grain');
+  assert.equal(redactTossCallbackUrl('https://linkzip.kr/payment/plan/billing/success?authKey=once&customerKey=lz_user'), '/payment/plan/billing/success');
 });

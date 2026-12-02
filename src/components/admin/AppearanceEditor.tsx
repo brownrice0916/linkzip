@@ -53,6 +53,11 @@ const DEFAULT_STICKER_X = 50;
 const DEFAULT_STICKER_Y = 16;
 const SAMPLE_BACKGROUND_IMAGE_URL = '/samples/linkzip-background-demo.svg';
 const SAMPLE_BACKGROUND_VIDEO_URL = '/samples/linkzip-background-demo.mp4';
+const pageTextWeightOptions = [
+  { value: 300, ko: '얇게', en: 'Light' },
+  { value: undefined, ko: '보통', en: 'Regular' },
+  { value: 700, ko: '굵게', en: 'Bold' },
+] as const;
 
 const backgroundGradients = [
   { id: 'sunset', label: '선셋', value: 'linear-gradient(145deg, #ffd7a8 0%, #ff9bb3 48%, #9c8cff 100%)' },
@@ -100,6 +105,7 @@ const AppearanceEditor = () => {
     buttonTextOpacity,
     fontFamily,
     titleFontFamily,
+    pageTextWeight,
     pageTextColor,
     pageTextOpacity,
     backgroundOpacity,
@@ -124,6 +130,9 @@ const AppearanceEditor = () => {
   const maxAnimatedStickers = entitlements.maxAnimatedStickers;
   const tr = (ko: string, en: string) => language === 'ko' ? ko : en;
   const currentTextScalePercent = textScalePercent ?? ({ sm: 90, md: 100, lg: 115 }[textScale || 'md']);
+  const selectedPageTextWeight = pageTextWeight === 300 || pageTextWeight === 700
+    ? pageTextWeight
+    : undefined;
   const stickerLabel = (id: string, fallback: string) => language === 'ko' ? ({
     '': '없음', 'pop-star': '팝 스타', 'lavender-bow': '라벤더 리본',
     'glossy-cherries': '글로시 체리', 'dream-butterfly': '드림 나비',
@@ -157,7 +166,7 @@ const AppearanceEditor = () => {
     }
     if (animated && activeStickers.filter((item) => item.animated).length >= maxAnimatedStickers) {
       alert(maxAnimatedStickers === 0
-        ? tr('움직이는 스티커는 스탠다드 플랜부터 사용할 수 있어요.', 'Animated stickers are available from Standard.')
+        ? tr('움직이는 스티커는 크리에이터 플랜부터 사용할 수 있어요.', 'Animated stickers are available from Creator.')
         : tr(`현재 플랜에서는 움직이는 스티커를 최대 ${maxAnimatedStickers}개까지 붙일 수 있어요.`, `Your current plan allows up to ${maxAnimatedStickers} animated stickers.`));
       return;
     }
@@ -189,7 +198,7 @@ const AppearanceEditor = () => {
     event.target.value = '';
     if (!file) return;
     if (!entitlements.canUseAdvancedDesign) {
-      alert(tr('배경 이미지 업로드는 스탠다드 플랜부터 사용할 수 있습니다.', 'Background image uploads require Standard.'));
+      alert(tr('배경 이미지 업로드는 크리에이터 플랜부터 사용할 수 있습니다.', 'Background image uploads require Creator.'));
       return;
     }
     if (!user?.uid) {
@@ -224,7 +233,7 @@ const AppearanceEditor = () => {
     event.target.value = '';
     if (!file) return;
     if (!entitlements.canUseAdvancedDesign) {
-      alert(tr('배경 영상 업로드는 스탠다드 플랜부터 사용할 수 있습니다.', 'Background video uploads require Standard.'));
+      alert(tr('배경 영상 업로드는 크리에이터 플랜부터 사용할 수 있습니다.', 'Background video uploads require Creator.'));
       return;
     }
     if (!user?.uid) {
@@ -643,6 +652,44 @@ const AppearanceEditor = () => {
             </div>
           </div>
 
+          {/* Page text weight */}
+          <div className="border-t border-gray-100 pt-6">
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div>
+                <span className="block text-sm font-bold text-gray-900">{tr('글자 굵기', 'Text weight')}</span>
+                <span className="text-xs text-gray-400">{tr('페이지 전체 글자 굵기를 조절합니다', 'Adjust the weight of all page copy')}</span>
+              </div>
+              <output className="min-w-14 rounded-xl bg-[#F7F7F5] px-3 py-1.5 text-center text-sm font-black text-gray-900">
+                {tr(
+                  pageTextWeightOptions.find((option) => option.value === selectedPageTextWeight)?.ko || '보통',
+                  pageTextWeightOptions.find((option) => option.value === selectedPageTextWeight)?.en || 'Regular',
+                )}
+              </output>
+            </div>
+            <div className="grid grid-cols-3 gap-2 rounded-2xl bg-[#F7F7F5] p-1.5">
+              {pageTextWeightOptions.map((option) => {
+                const isSelected = selectedPageTextWeight === option.value;
+                return (
+                  <button
+                    key={option.ko}
+                    type="button"
+                    onClick={() => setDesignSettings({ pageTextWeight: option.value })}
+                    aria-pressed={isSelected}
+                    className={clsx(
+                      'min-w-0 cursor-pointer rounded-xl px-2 py-2.5 text-gray-700 transition-all',
+                      isSelected
+                        ? 'bg-white text-gray-950 shadow-xs ring-1 ring-gray-300'
+                        : 'hover:bg-white/70',
+                    )}
+                    style={{ fontWeight: option.value || 400 }}
+                  >
+                    <span className="block truncate text-xs">{tr(option.ko, option.en)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Modal Overlay */}
           {activeFontModal && createPortal(
             <div className="fixed inset-0 z-[30000] flex items-center justify-center bg-black/40 p-4 backdrop-blur-xs">
@@ -795,13 +842,13 @@ const AppearanceEditor = () => {
                 const activeStyle = backgroundStyle || (backgroundVideoUrl ? 'video' : backgroundImageUrl ? 'image' : 'fill');
                 return <button key={style} type="button" onClick={() => {
                   if (isPaidFeature && !entitlements.canUseAdvancedDesign) {
-                    alert(tr('벽지, 이미지, 영상 배경은 스탠다드 플랜부터 사용할 수 있습니다.', 'Wallpaper, image, and video backgrounds require Standard.'));
+                    alert(tr('벽지, 이미지, 영상 배경은 크리에이터 플랜부터 사용할 수 있습니다.', 'Wallpaper, image, and video backgrounds require Creator.'));
                     return;
                   }
                   setDesignSettings({ backgroundStyle: style });
                 }} className={clsx('relative flex min-h-20 cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 p-2 text-[10px] font-black transition', activeStyle === style ? 'border-black bg-gray-50 shadow-sm' : 'border-gray-200 bg-white hover:border-gray-400')}>
                   {icon}<span>{label}</span>
-                  {isPaidFeature && <span className="design-premium-badge absolute right-1.5 top-1.5" aria-label={tr('스탠다드 기능', 'Standard feature')}><Zap aria-hidden="true" /></span>}
+                  {isPaidFeature && <span className="design-premium-badge absolute right-1.5 top-1.5" aria-label={tr('크리에이터 기능', 'Creator feature')}><Zap aria-hidden="true" /></span>}
                 </button>;
               })}
             </div>
@@ -896,8 +943,8 @@ const AppearanceEditor = () => {
           {activeStickers.length > 0 && <button type="button" onClick={() => setDesignSettings({ stickers: activeStickers.map((item) => ({ ...item, x: DEFAULT_STICKER_X, y: DEFAULT_STICKER_Y })) })} className="w-full rounded-2xl border border-gray-200 py-3 text-xs font-black text-gray-700 transition hover:bg-gray-50">{tr('전체 위치 초기화', 'Reset all positions')}</button>}
           <div className="border-t border-gray-100 pt-5">
             <div className="mb-3 flex items-start justify-between gap-3">
-              <div><h3 className="text-sm font-black text-gray-900">{tr('움직이는 스티커', 'Animated stickers')}</h3><p className="mt-1 text-xs font-medium text-gray-400">{maxAnimatedStickers === 0 ? tr('스탠다드 플랜부터 사용할 수 있습니다.', 'Available from Standard.') : tr(`현재 플랜에서 최대 ${maxAnimatedStickers}개까지 추가할 수 있습니다.`, `Add up to ${maxAnimatedStickers} on your plan.`)}</p></div>
-              {!entitlements.canUseAnimatedStickers && <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#171714] bg-[#d9ff67] px-2 py-1 text-[9px] font-black"><Zap className="h-3 w-3" /> {tr('스탠다드', 'Standard')}</span>}
+              <div><h3 className="text-sm font-black text-gray-900">{tr('움직이는 스티커', 'Animated stickers')}</h3><p className="mt-1 text-xs font-medium text-gray-400">{maxAnimatedStickers === 0 ? tr('크리에이터 플랜부터 사용할 수 있습니다.', 'Available from Creator.') : tr(`현재 플랜에서 최대 ${maxAnimatedStickers}개까지 추가할 수 있습니다.`, `Add up to ${maxAnimatedStickers} on your plan.`)}</p></div>
+              {!entitlements.canUseAnimatedStickers && <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#171714] bg-[#d9ff67] px-2 py-1 text-[9px] font-black"><Zap className="h-3 w-3" /> {tr('크리에이터', 'Creator')}</span>}
             </div>
             <GiphyPicker kind="stickers" onSelect={(url) => addSticker(url, true)} />
           </div>

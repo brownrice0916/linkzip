@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, LoaderCircle, XCircle } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { parseTossPaymentCallback } from '../domain/paymentCallback';
+import { parseTossPaymentCallback, redactTossCallbackUrl } from '../domain/paymentCallback';
 import {
   confirmTossDonationPayment,
   type TossDonationConfirmation,
@@ -20,6 +20,7 @@ export default function DonationPaymentSuccess() {
       setError('후원 결제 승인 정보가 올바르지 않습니다.');
       return;
     }
+    window.history.replaceState(window.history.state, '', redactTossCallbackUrl(window.location.href));
     void confirmTossDonationPayment(callback.paymentKey, callback.orderId, callback.amount)
       .then((confirmation) => {
         clearPendingTossPayment(callback.orderId);

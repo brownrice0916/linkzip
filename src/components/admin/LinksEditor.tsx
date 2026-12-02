@@ -71,9 +71,22 @@ import { BlockList } from "./BlockList";
 import { ColorPickerPopover } from "./ColorPickerPopover";
 import { deletePublicFile, uploadPublicFile, uploadPublicImage } from "../../services/storageService";
 import { BETA_LIFETIME_PREMIUM_GRANT, entitlementsForMember, workspaceUsage } from "../../domain/membershipPlans";
+import { containsNoticeBlock, getLinkBlockKind } from "../../domain/linkBehavior";
 import { requestUpgradePrompt } from "../UpgradePromptHost";
 import { useNavigate } from "react-router-dom";
-import { STOREFRONT_AVAILABLE } from "../../config/featureFlags";
+import { PRODUCT_SALES_AVAILABLE, STOREFRONT_AVAILABLE } from "../../config/featureFlags";
+
+const isProductSalesBlock = (block: CustomLink) => (
+  block.type === "sales"
+  || block.type === "affiliate_product"
+  || block.blockKind === "store"
+);
+
+const linksWithoutProductSales = (links: CustomLink[]): CustomLink[] => links
+  .filter((block) => !isProductSalesBlock(block))
+  .map((block) => block.type === "collection"
+    ? { ...block, links: linksWithoutProductSales(block.links || []) }
+    : block);
 
 const getSocialIconComp = (platform: string) => {
   return getLinkIcon(platform);
@@ -113,17 +126,6 @@ const getThumbnailPreviewStyle = (link: CustomLink): React.CSSProperties => {
     transformOrigin: "top left",
     transform: `scale(${zoom}) translate(${-cropX * 100}%, ${-cropY * 100}%)`,
   };
-};
-
-const getBlockKind = (link: CustomLink) => {
-  if (link.blockKind) return link.blockKind;
-  if (link.type === "sales") {
-    return link.salesConfig?.salesType === "product" ? "product_sales" : "digital_file_sales";
-  }
-  if (link.type) return link.type;
-  if (link.url?.includes("/guestbook") || link.title?.includes("방명록")) return "guestbook";
-  if (link.title?.includes("비즈니스") || link.title?.includes("오픈채팅")) return "contact";
-  return "link";
 };
 
 const blockHeaderMeta: Record<string, { label: string; icon: React.ComponentType<{ className?: string }>; badge: string }> = {
@@ -190,12 +192,6 @@ const resolveCollectionDisplayMode = (collection: CustomLink) => {
   return collection.layout || "list";
 };
 
-const containsNoticeBlock = (links: CustomLink[]): boolean => links.some((link) => (
-  link.type === "notice"
-  || link.url?.includes("/notice")
-  || containsNoticeBlock(link.links || [])
-));
-
 const LinksEditor = () => {
   const navigate = useNavigate();
   const {
@@ -222,13 +218,14 @@ const LinksEditor = () => {
   const isKo = language === 'ko';
   const planEntitlements = entitlementsForMember(membershipPlan, membershipGrant);
   const currentUsage = workspaceUsage({ customLinks });
+  const editorLinks = PRODUCT_SALES_AVAILABLE ? customLinks : linksWithoutProductSales(customLinks);
 
   const focusPreviewBlock = (blockId: string) => {
     window.dispatchEvent(new CustomEvent("linkzip:focus-preview-block", { detail: { blockId } }));
   };
 
   const renderBlockIdentity = (link: CustomLink, summary = link.title, typeBadge?: React.ReactNode) => {
-    const kind = getBlockKind(link);
+    const kind = getLinkBlockKind(link);
     const meta = blockHeaderMeta[kind] || blockHeaderMeta.link;
     const Icon = meta.icon;
     const normalizedSummary = summary?.trim();
@@ -838,6 +835,9 @@ const LinksEditor = () => {
   };
 
   const handleSelectBlockType = (blockType: string) => {
+    if (!PRODUCT_SALES_AVAILABLE && ["store", "digital_file_sales", "product_sales", "affiliate_product", "sales"].includes(blockType)) {
+      return;
+    }
     if (blockType === "store" && !STOREFRONT_AVAILABLE) {
       alert(isKo ? "스토어 기능을 준비하고 있어요." : "The store is coming soon.");
       return;
@@ -903,7 +903,11 @@ const LinksEditor = () => {
         type: "sns",
         title: "SNS",
         isVisible: true,
-        snsLinks: [],
+        snsLinks: [{
+          id: `sns-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          platform: "instagram",
+          value: "",
+        }],
       });
     } else if (blockType === "donation") {
       addBlockToTarget({
@@ -1098,7 +1102,7 @@ const LinksEditor = () => {
   ) => {
     const isCollapsed = isBlockCollapsed(link.id, true);
     const ThumbnailIcon = getLinkIcon(link.iconName || "link");
-    const blockKind = getBlockKind(link);
+    const blockKind = getLinkBlockKind(link);
     const supportsLinkDisplay = blockKind === "link" || blockKind === "store";
     const isFixedInternalLink = blockKind === "guestbook" || blockKind === "anonymous_message" || blockKind === "store";
     const fixedInternalUrl = blockKind === "guestbook"
@@ -3393,16 +3397,16 @@ const LinksEditor = () => {
         <button
           type="button"
           onClick={handleStoreEntry}
-          className="relative flex h-[52px] w-[52px] cursor-pointer items-center justify-center self-center rounded-2xl border border-gray-200 bg-white text-gray-950 shadow-xs transition hover:-translate-y-0.5 hover:border-black hover:shadow-md sm:hidden"
+          className={clsx("relative flex h-[52px] w-[52px] cursor-pointer items-center justify-center self-center rounded-2xl border border-gray-200 bg-white text-gray-950 shadow-xs transition hover:-translate-y-0.5 hover:border-black hover:shadow-md sm:hidden", !STOREFRONT_AVAILABLE && "hidden")}
           aria-label={profile.storefront ? (isKo ? "내 스토어 관리" : "Manage my store") : (isKo ? "스토어 추가" : "Add store")}
           title={profile.storefront ? (isKo ? "내 스토어" : "My store") : (isKo ? "스토어 추가" : "Add store")}
         >
           <ShoppingBag className="h-5 w-5" />
           {!profile.storefront && <span className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full border-2 border-white bg-black text-white"><Plus className="h-3 w-3 stroke-[3]" /></span>}
-          {profile.storefront?.enabled && <span className="absolute bottom-1.5 right-1.5 h-2 w-2 rounded-full border border-white bg-emerald-500" />}
+          {profile.storefront?.enabled && profile.storefront.showOnProfile !== false && <span className="absolute bottom-1.5 right-1.5 h-2 w-2 rounded-full border border-white bg-emerald-500" />}
         </button>
 
-        <div className="group hidden min-w-0 items-center gap-2 rounded-3xl border border-gray-200 bg-white p-3 shadow-xs transition hover:-translate-y-0.5 hover:border-black hover:shadow-md sm:flex">
+        <div className={clsx("group hidden min-w-0 items-center gap-2 rounded-3xl border border-gray-200 bg-white p-3 shadow-xs transition hover:-translate-y-0.5 hover:border-black hover:shadow-md sm:flex", !STOREFRONT_AVAILABLE && "sm:!hidden")}>
           <button
             type="button"
             onClick={handleStoreEntry}
@@ -3423,18 +3427,22 @@ const LinksEditor = () => {
             {!profile.storefront && <ChevronRight className="h-5 w-5 shrink-0 text-gray-400 transition group-hover:translate-x-0.5 group-hover:text-black" />}
           </button>
           {profile.storefront && STOREFRONT_AVAILABLE && (
-            <button
-              type="button"
-              role="switch"
-              aria-checked={profile.storefront.enabled}
-              aria-label={isKo ? "스토어 공개 여부" : "Store visibility"}
-              onClick={() => {
-                setProfile({ ...profile, storefront: { ...profile.storefront!, enabled: !profile.storefront!.enabled } });
-              }}
-              className={clsx("relative h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-black transition", profile.storefront.enabled ? "bg-black" : "bg-gray-200")}
-            >
-              <span className={clsx("absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform", profile.storefront.enabled && "translate-x-5")} />
-            </button>
+            <div className="flex shrink-0 flex-col items-end gap-1">
+              <span className="text-[10px] font-black text-gray-500">{isKo ? "프로필에 표시" : "Show on profile"}</span>
+              <button
+                type="button"
+                role="switch"
+                disabled={profile.storefront.enabled !== true || profile.storefront.sellerVerificationStatus !== 'approved'}
+                aria-checked={profile.storefront.enabled === true && profile.storefront.showOnProfile !== false}
+                aria-label={isKo ? "프로필에 스토어 표시" : "Show store on profile"}
+                onClick={() => {
+                  setProfile({ ...profile, storefront: { ...profile.storefront!, showOnProfile: profile.storefront!.showOnProfile === false } });
+                }}
+                className={clsx("relative h-7 w-12 shrink-0 rounded-full border-2 border-black transition disabled:cursor-not-allowed disabled:border-gray-300 disabled:opacity-45", profile.storefront.enabled === true && profile.storefront.showOnProfile !== false ? "bg-black" : "bg-gray-200")}
+              >
+                <span className={clsx("absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform", profile.storefront.enabled === true && profile.storefront.showOnProfile !== false && "translate-x-5")} />
+              </button>
+            </div>
           )}
         </div>
         </div>
@@ -3462,7 +3470,7 @@ const LinksEditor = () => {
       {/* Custom Links & Collections List */}
       <div ref={blockListRef} className="admin-link-blocks space-y-4">
         <BlockList
-          links={customLinks}
+          links={editorLinks}
           onReorder={reorderLinks}
           renderLink={renderLinkItem}
           renderCollection={renderCollection}

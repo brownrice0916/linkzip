@@ -7,24 +7,22 @@ import { getUserByUid, saveUserData } from "./services/userService";
 import type { PageSticker, ProfileWorkspace } from "./store/useStore";
 import { resolveActiveMembershipPlan } from "./domain/membershipPlans";
 import UpgradePromptHost from "./components/UpgradePromptHost";
-import {
-  BETA_ACCESS_ERROR_EVENT,
-  BETA_INVITE_SESSION_KEY,
-  betaErrorMessage,
-  checkBetaAccess,
-  redeemBetaInvite,
-} from "./services/betaAccessService";
-import { LOGIN_INTENT_SESSION_KEY, parkAuthError } from "./constants/authFlow";
-import { STOREFRONT_AVAILABLE } from "./config/featureFlags";
+import { BETA_INVITE_SESSION_KEY, initializePublicSignup } from "./services/betaAccessService";
+import { LOGIN_INTENT_SESSION_KEY, SIGNUP_INTENT_SESSION_KEY, parkAuthError } from "./constants/authFlow";
+import { isSocialAuthCompletionPath } from "./domain/authFlow";
+import { PRODUCT_SALES_AVAILABLE, STOREFRONT_AVAILABLE } from "./config/featureFlags";
 import { isE2ERuntime, subscribeE2EAuthState } from "./lib/e2eRuntime";
 import SiteAdminRoute from "./components/SiteAdminRoute";
+import LoadingScreen from "./components/LoadingScreen";
 
 const Landing = lazy(() => import("./pages/Landing"));
 const OnboardingFlow = lazy(() => import("./pages/onboarding/OnboardingFlow"));
 const Admin = lazy(() => import("./pages/Admin"));
 const PublicProfile = lazy(() => import("./pages/PublicProfile"));
-const StoreComingSoon = lazy(() => import("./pages/StoreComingSoon"));
 const StoreEditorPage = lazy(() => import("./pages/StoreEditorPage"));
+const StoreProductEditorPage = lazy(() => import("./pages/StoreProductEditorPage"));
+const StoreOrdersPage = lazy(() => import("./pages/StoreOrdersPage"));
+const StoreOrderDetailPage = lazy(() => import("./pages/StoreOrderDetailPage"));
 const PublicStore = lazy(() => import("./pages/PublicStore"));
 const GuestbookPage = lazy(() => import("./pages/GuestbookPage"));
 const NoticePage = lazy(() => import("./pages/NoticePage").then((module) => ({ default: module.NoticePage })));
@@ -35,6 +33,8 @@ const DonationPaymentSuccess = lazy(() => import("./pages/DonationPaymentSuccess
 const DonationPaymentFail = lazy(() => import("./pages/DonationPaymentFail"));
 const PlanPaymentSuccess = lazy(() => import("./pages/PlanPaymentSuccess"));
 const PlanPaymentFail = lazy(() => import("./pages/PlanPaymentFail"));
+const PlanBillingSuccess = lazy(() => import("./pages/PlanBillingSuccess"));
+const PlanBillingFail = lazy(() => import("./pages/PlanBillingFail"));
 const PlanManagementPage = lazy(() => import("./pages/PlanManagementPage"));
 const LegalPage = lazy(() => import("./pages/LegalPage"));
 const SiteAdmin = lazy(() => import("./pages/SiteAdmin"));
@@ -56,14 +56,14 @@ const loadedStickers = (design: any): PageSticker[] => {
   }];
 };
 
-const RoutePendingScreen = () => (
-  <div aria-hidden="true" className="min-h-[100svh] w-full bg-[#f7f7f4]" />
-);
-
 const RouteTransitionBoundary = ({ children }: { children: React.ReactNode }) => {
   const { pathname } = useLocation();
+  const isProfilePage = /^\/[^/]+\/?$/.test(pathname);
   return (
-    <Suspense key={pathname} fallback={<RoutePendingScreen />}>
+    <Suspense
+      key={pathname}
+      fallback={<LoadingScreen message={isProfilePage ? "프로필을 불러오는 중입니다." : "페이지를 불러오는 중입니다."} />}
+    >
       {children}
     </Suspense>
   );
@@ -89,7 +89,10 @@ function App() {
   const isPublicProfileRoute = (/^\/[^/]+\/?$/.test(window.location.pathname)
     || /^\/[^/]+\/shop\/?$/.test(window.location.pathname))
     && !reservedSingleSegmentRoutes.has(firstPathSegment);
-  const routeReady = !loading || isPublicProfileRoute;
+  // OAuth completion pages must stay mounted while Firebase emits its new auth
+  // state. Unmounting them here races the callback against the app bootstrap
+  // and briefly exposes /login or /signup before the final destination is known.
+  const routeReady = !loading || isPublicProfileRoute || isSocialAuthCompletionPath(window.location.pathname);
 
   const loadData = useStore((state) => state.loadData);
 
@@ -155,6 +158,7 @@ function App() {
           buttonTextOpacity: 100,
           fontFamily: 'Inter',
           titleFontFamily: '',
+          pageTextWeight: undefined,
           pageTextColor: undefined,
           pageTextOpacity: 100,
           backgroundOpacity: 100,
@@ -179,34 +183,20 @@ function App() {
         }
 
         try {
-          const pendingInvite = sessionStorage.getItem(BETA_INVITE_SESSION_KEY);
-          let betaAllowed = Boolean(resolvedUser);
-          if (pendingInvite) {
-            try {
-              betaAllowed = (await redeemBetaInvite(pendingInvite)).allowed;
-            } finally {
-              sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
-            }
-          } else if (!betaAllowed) {
-            // An existing LinkZip user has already passed the private-beta
-            // gate. Rechecking the callable on every social-login return can
-            // incorrectly sign that user out when the mobile network is slow
-            // or the access check is briefly unavailable.
-            betaAllowed = (await checkBetaAccess()).allowed;
+          const signupInProgress = sessionStorage.getItem(SIGNUP_INTENT_SESSION_KEY) === '1'
+            || Boolean(sessionStorage.getItem(BETA_INVITE_SESSION_KEY));
+          sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
+          if (!resolvedUser && signupInProgress && !isE2ERuntime) {
+            await initializePublicSignup();
+            resolvedUser = await getUserByUid(user.uid);
           }
-
-          if (betaAllowed) {
-            resolvedUser = await getUserByUid(user.uid) || resolvedUser;
+          if (!resolvedUser && !signupInProgress) {
+            throw new Error('가입된 LinkZip 계정을 찾을 수 없습니다.');
           }
-
-          if (!betaAllowed) {
-            throw new Error('비공개 베타는 초대코드를 받은 분만 가입할 수 있습니다.');
-          }
-
           setUser(user);
         } catch (error) {
-          console.error("Beta access denied", error);
-          const message = betaErrorMessage(error);
+          console.error("Account access denied", error);
+          const message = error instanceof Error ? error.message : '계정 정보를 확인하지 못했습니다.';
           setUser(null);
           sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
           if (!resolvedUser) {
@@ -227,7 +217,6 @@ function App() {
             kind: sessionStorage.getItem(LOGIN_INTENT_SESSION_KEY) === '1' ? 'account-not-found' : 'error',
             detail: message,
           }, { keepExisting: true });
-          window.dispatchEvent(new CustomEvent(BETA_ACCESS_ERROR_EVENT, { detail: message }));
           setLoading(false);
           return;
         }
@@ -257,6 +246,7 @@ function App() {
                 buttonTextOpacity: data.design?.buttonTextOpacity ?? 100,
                 fontFamily: data.design?.fontFamily || 'Inter',
                 titleFontFamily: data.design?.titleFontFamily || '',
+                pageTextWeight: data.design?.pageTextWeight,
                 pageTextColor: data.design?.pageTextColor,
                 pageTextOpacity: data.design?.pageTextOpacity ?? 100,
                 backgroundOpacity: data.design?.backgroundOpacity ?? 100,
@@ -286,6 +276,7 @@ function App() {
               buttonTextOpacity: data.design?.buttonTextOpacity ?? 100,
               fontFamily: data.design?.fontFamily || 'Inter',
               titleFontFamily: data.design?.titleFontFamily || '',
+              pageTextWeight: data.design?.pageTextWeight,
               pageTextColor: data.design?.pageTextColor,
               pageTextOpacity: data.design?.pageTextOpacity ?? 100,
               backgroundOpacity: data.design?.backgroundOpacity ?? 100,
@@ -295,7 +286,7 @@ function App() {
               stickers: loadedStickers(data.design),
               teamMembers: data.teamMembers || [],
               // Deliberately not seeded from the profile document. The live rules
-              // and the linked account belong to instagramConnections/{uid}, which
+              // and the linked account belong to the profile-scoped connection, which
               // is what the DM automation actually runs on; the copy that used to
               // live here outlived a disconnect and reappeared on the next
               // connect, and then got saved back over the real (empty) rules.
@@ -303,7 +294,7 @@ function App() {
               dmRules: [],
               alimtalkSettings: data.alimtalkSettings,
               instagramAccount: '',
-              pageViews: data.pageViews || 0,
+              pageViews: 0,
               membershipPlan: resolveActiveMembershipPlan(data.membershipPlan, data.membershipPeriodEndsAt, Date.now(), data.membershipGrant),
               membershipPeriodEndsAt: data.membershipPeriodEndsAt?.toDate?.().toISOString?.()
                 || (typeof data.membershipPeriodEndsAt === 'string' ? data.membershipPeriodEndsAt : null),
@@ -401,9 +392,41 @@ function App() {
         <Route
           path="/admin/store"
           element={
-            <ProtectedRoute>
-              {STOREFRONT_AVAILABLE ? <StoreEditorPage /> : <StoreComingSoon />}
-            </ProtectedRoute>
+            PRODUCT_SALES_AVAILABLE ? <ProtectedRoute>
+              <StoreEditorPage />
+            </ProtectedRoute> : <Navigate to="/admin/content" replace />
+          }
+        />
+        <Route
+          path="/admin/store/products/new"
+          element={
+            PRODUCT_SALES_AVAILABLE ? <ProtectedRoute>
+              <StoreProductEditorPage />
+            </ProtectedRoute> : <Navigate to="/admin/content" replace />
+          }
+        />
+        <Route
+          path="/admin/store/products/:productId/edit"
+          element={
+            PRODUCT_SALES_AVAILABLE ? <ProtectedRoute>
+              <StoreProductEditorPage />
+            </ProtectedRoute> : <Navigate to="/admin/content" replace />
+          }
+        />
+        <Route
+          path="/admin/store/orders"
+          element={
+            PRODUCT_SALES_AVAILABLE ? <ProtectedRoute>
+              <StoreOrdersPage />
+            </ProtectedRoute> : <Navigate to="/admin/content" replace />
+          }
+        />
+        <Route
+          path="/admin/store/orders/:orderId"
+          element={
+            PRODUCT_SALES_AVAILABLE ? <ProtectedRoute>
+              <StoreOrderDetailPage />
+            </ProtectedRoute> : <Navigate to="/admin/content" replace />
           }
         />
         <Route
@@ -421,13 +444,15 @@ function App() {
         <Route path="/notice/:username" element={<NoticePage />} />
         <Route path="/:username/notice" element={<NoticePage />} />
         <Route path="/:username/message" element={<AnonymousMessagePage />} />
-        <Route path="/:username/shop" element={STOREFRONT_AVAILABLE ? <PublicStore /> : <StoreComingSoon />} />
+        <Route path="/:username/shop" element={STOREFRONT_AVAILABLE ? <PublicStore /> : <Navigate to="/" replace />} />
         <Route path="/payment/success" element={<PaymentSuccess />} />
         <Route path="/payment/fail" element={<PaymentFail />} />
         <Route path="/payment/donation/success" element={<DonationPaymentSuccess />} />
         <Route path="/payment/donation/fail" element={<DonationPaymentFail />} />
         <Route path="/payment/plan/success" element={<ProtectedRoute><PlanPaymentSuccess /></ProtectedRoute>} />
         <Route path="/payment/plan/fail" element={<ProtectedRoute><PlanPaymentFail /></ProtectedRoute>} />
+        <Route path="/payment/plan/billing/success" element={<ProtectedRoute><PlanBillingSuccess /></ProtectedRoute>} />
+        <Route path="/payment/plan/billing/fail" element={<ProtectedRoute><PlanBillingFail /></ProtectedRoute>} />
         <Route path="/terms" element={<LegalPage />} />
         <Route path="/privacy" element={<LegalPage />} />
         <Route path="/refund-policy" element={<LegalPage />} />

@@ -43,6 +43,8 @@ export interface BetaMember {
   membershipBillingCycle: 'monthly' | 'annual' | '' | string;
   membershipPeriodStartedAt: string | null;
   membershipPeriodEndsAt: string | null;
+  membershipSubscriptionStatus: string;
+  membershipNextBillingAt: string | null;
   membershipGrant?: string | null;
   membershipPaymentProvider: string;
   membershipPaymentCount: number;
@@ -150,15 +152,19 @@ export const validateBetaInvite = async (code: string): Promise<{valid: boolean}
   return (await callable({ code })).data;
 };
 
-export const requestEmailSignupCode = async (input: {email: string; inviteCode: string}) => {
+export const requestEmailSignupCode = async (input: {email: string}) => {
   const callable = httpsCallable<typeof input, {sent: boolean; expiresInSeconds: number}>(functions, 'requestEmailSignupCode');
   return (await callable(input)).data;
+};
+
+export const initializePublicSignup = async () => {
+  const callable = httpsCallable<undefined, {initialized: boolean}>(functions, 'initializePublicSignup');
+  return (await callable()).data;
 };
 
 export const completeEmailSignup = async (input: {
   email: string;
   password: string;
-  inviteCode: string;
   verificationCode: string;
 }) => {
   const callable = httpsCallable<typeof input, {created: boolean}>(functions, 'completeEmailSignup');
@@ -216,5 +222,5 @@ export const betaErrorMessage = (error: unknown) => {
   if (code === 'functions/internal' || code === 'functions/not-found' || cleaned.toLowerCase() === 'internal') {
     return '요청을 처리하지 못했어요. 잠시 후 다시 시도해주세요.';
   }
-  return cleaned || '초대코드를 확인하지 못했습니다.';
+  return cleaned || '요청을 처리하지 못했어요. 잠시 후 다시 시도해주세요.';
 };

@@ -16,8 +16,6 @@ const createAccount = async (page: Parameters<typeof test>[0]['page']) => {
   const email = `responsive-${Date.now()}-${Math.random().toString(36).slice(2)}@linkzip.test`;
 
   await page.goto('/signup');
-  await page.getByLabel('초대코드', { exact: true }).fill('E2-E2E2E-E2E2E');
-  await page.getByRole('button', { name: '초대코드 확인' }).click();
   await page.getByLabel('이메일', { exact: true }).fill(email);
   await page.getByLabel(/비밀번호/).fill('E2E-password-1234');
   await page.getByRole('checkbox').check();
@@ -90,5 +88,43 @@ test.describe('mobile and tablet layout regression', () => {
     }));
     expect(viewportState.shellHeight).toBeLessThanOrEqual(viewportState.height + 1);
     expect(viewportState.bodyOverflowX).not.toBe('auto');
+  });
+
+  test('mobile navigation exposes Instagram DM automation', async ({ page, isMobile }) => {
+    test.skip(!isMobile, 'Mobile navigation is only rendered on touch-sized layouts.');
+    await createAccount(page);
+    await page.goto('/admin/content');
+
+    const dmTab = page.getByRole('button', { name: 'DM', exact: true });
+    await expect(dmTab).toBeVisible();
+    await dmTab.click();
+
+    await expect(page).toHaveURL(/\/admin\/marketing$/);
+    await expect(page.getByRole('heading', { name: '인스타그램 DM 자동 발송' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '카카오 알림톡' })).toBeVisible();
+    await page.getByRole('button', { name: '연동 시작' }).click();
+    await expect(page.getByRole('dialog', { name: 'SOLAPI 알림톡 연결' })).toBeVisible();
+    await expect(page.getByLabel('SOLAPI API Secret')).toHaveAttribute('type', 'password');
+    await page.getByRole('button', { name: '연동 창 닫기' }).click();
+    await expect(page.locator('.linkzip-admin')).toHaveClass(/mobile-standalone-page/);
+    await expect(page.locator('.admin-live-preview')).toBeHidden();
+
+    const mobileDmLayout = await page.evaluate(() => {
+      const toolbar = document.querySelector<HTMLElement>('.mobile-admin-toolbar');
+      const panel = document.querySelector<HTMLElement>('.admin-main-panel');
+      if (!toolbar || !panel) return null;
+      const toolbarBox = toolbar.getBoundingClientRect();
+      const panelBox = panel.getBoundingClientRect();
+      return {
+        toolbarBottom: toolbarBox.bottom,
+        panelTop: panelBox.top,
+        panelBottom: panelBox.bottom,
+        viewportHeight: window.innerHeight,
+      };
+    });
+    expect(mobileDmLayout).not.toBeNull();
+    expect(Math.abs((mobileDmLayout?.panelTop ?? 0) - (mobileDmLayout?.toolbarBottom ?? 0))).toBeLessThanOrEqual(1);
+    expect(Math.abs((mobileDmLayout?.panelBottom ?? 0) - (mobileDmLayout?.viewportHeight ?? 0))).toBeLessThanOrEqual(1);
+    await assertNoViewportOverflow(page);
   });
 });

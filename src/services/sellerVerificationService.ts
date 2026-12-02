@@ -33,6 +33,23 @@ export interface SellerVerificationState extends Partial<SellerVerificationAppli
   rejectionReason?: string;
 }
 
+export interface TossPayoutStatusState {
+  configured: boolean;
+  sellerId: string;
+  refSellerId: string;
+  status: 'NOT_REGISTERED' | 'APPROVAL_REQUIRED' | 'PARTIALLY_APPROVED' | 'KYC_REQUIRED' | 'APPROVED';
+  needsSync: boolean;
+  identityVerificationRequired: boolean;
+  canReceivePayout: boolean;
+  summary: {
+    holding: number;
+    ready: number;
+    processing: number;
+    completed: number;
+    reviewRequired: number;
+  };
+}
+
 const callable = <Request, Response>(name: string) =>
   httpsCallable<Request, Response>(getFunctions(app, 'asia-northeast3'), name);
 
@@ -43,5 +60,15 @@ export async function getSellerVerification(): Promise<SellerVerificationState> 
 
 export async function submitSellerVerification(application: SellerVerificationApplication): Promise<SellerVerificationState> {
   const result = await callable<SellerVerificationApplication, SellerVerificationState>('submitSellerVerification')(application);
+  return result.data;
+}
+
+export async function getTossPayoutStatus(): Promise<TossPayoutStatusState> {
+  const result = await callable<Record<string, never>, TossPayoutStatusState>('getTossPayoutStatus')({});
+  return result.data;
+}
+
+export async function registerTossPayoutSeller(): Promise<TossPayoutStatusState> {
+  const result = await callable<Record<string, never>, TossPayoutStatusState>('registerTossPayoutSeller')({});
   return result.data;
 }

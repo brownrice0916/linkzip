@@ -5,6 +5,11 @@ const LOCAL_PAYMENT_ORIGINS = new Set([
   "http://127.0.0.1:5174",
 ]);
 
+const PRODUCTION_PAYMENT_ORIGINS = new Set([
+  "https://linkzip.kr",
+  "https://www.linkzip.kr",
+]);
+
 interface MarketplacePaymentAccess {
   origin: string;
   marketplaceSettlementEnabled: boolean;
@@ -13,13 +18,27 @@ interface MarketplacePaymentAccess {
 
 /**
  * Real marketplace payments stay behind the settlement-contract switch.
- * Local development may use Toss' non-charging sandbox only when the server
- * is also configured with a test secret key that matches the client key.
+ * Toss' non-charging sandbox may run only on loopback origins. Public LinkZip
+ * origins require a live secret and the settlement contract switch.
  */
 export const canCreateMarketplaceTossOrder = ({
   origin,
   marketplaceSettlementEnabled,
   tossSecretKey,
-}: MarketplacePaymentAccess): boolean => marketplaceSettlementEnabled || (
-  LOCAL_PAYMENT_ORIGINS.has(origin) && tossSecretKey.trim().startsWith("test_")
-);
+}: MarketplacePaymentAccess): boolean => {
+  const secretKey = tossSecretKey.trim();
+  if (LOCAL_PAYMENT_ORIGINS.has(origin)) return secretKey.startsWith("test_");
+  return PRODUCTION_PAYMENT_ORIGINS.has(origin)
+    && marketplaceSettlementEnabled
+    && secretKey.startsWith("live_");
+};
+
+/**
+ * Browser-initiated payment endpoints must never let a Toss sandbox key grant
+ * paid goods or membership on the public production origin.
+ */
+export const canUseTossSecretForOrigin = (origin: string, tossSecretKey: string): boolean => {
+  const secretKey = tossSecretKey.trim();
+  if (LOCAL_PAYMENT_ORIGINS.has(origin)) return secretKey.startsWith("test_");
+  return PRODUCTION_PAYMENT_ORIGINS.has(origin) && secretKey.startsWith("live_");
+};

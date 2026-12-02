@@ -8,11 +8,12 @@ import {
   type DesignSettings,
   type NoticeConfig,
   type ReservationScheduleItem,
+  type AnnouncementBannerSettings,
 } from "../store/useStore";
-import { STOREFRONT_AVAILABLE } from "../config/featureFlags";
+import { PRODUCT_SALES_AVAILABLE, STOREFRONT_AVAILABLE } from "../config/featureFlags";
 import { EllipsisVertical, Link2, X, Mail, Copy, Check, Share2, Bell, ExternalLink, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, ShoppingBag, FileDown, MapPin, HandHeart, MoveDiagonal2, Trash2, Search } from "lucide-react";
 import { getLinkIcon } from "../lib/icons";
-import { getSocialUrl, normalizeSocialPlatform } from "../lib/social";
+import { getSocialUrl, limitProfileSocialLinks, normalizeSocialPlatform } from "../lib/social";
 import { DonationVisitorModal } from "./DonationVisitorModal";
 import { DonationFeed } from "./DonationFeed";
 import { CustomerInfoVisitorCard } from "./CustomerInfoVisitorCard";
@@ -27,6 +28,18 @@ import BusinessFooter from "./BusinessFooter";
 import { getPublicFileDownloadUrl } from "../services/storageService";
 import { ensureDesignFontLoaded } from "../services/fontLoader";
 import { getBackgroundPatternStyle } from "../domain/backgroundPatterns";
+import { normalizeExternalUrl } from "../domain/profileData";
+import {
+  getAnnouncementBannerDuration,
+  getAnnouncementBannerSettings,
+  shouldShowAnnouncementBanner,
+} from "../domain/announcementBanner";
+import {
+  getLinkPresentationTitle,
+  isGuestbookBlock,
+  isNoticeBlock,
+  resolveLinkDestination,
+} from "../domain/linkBehavior";
 
 interface LinkTreePreviewProps {
   profile?: UserProfile;
@@ -41,6 +54,12 @@ interface LinkTreePreviewProps {
   stickerEditable?: boolean;
   beforeSalesOrder?: () => Promise<'ready' | 'cancelled' | 'failed'>;
 }
+
+const isProductSalesBlock = (block: CustomLink) => (
+  block.type === "sales"
+  || block.type === "affiliate_product"
+  || block.blockKind === "store"
+);
 
 const getScheduleDate = (value: string | undefined, fallbackYear: number) => {
   const match = value?.match(/(?:(\d{4})[-./])?(\d{1,2})[-./](\d{1,2})/);
@@ -145,11 +164,52 @@ const getThumbnailImageStyle = (link: CustomLink): React.CSSProperties => {
   };
 };
 
-const getPreviewLinkTitle = (link: CustomLink): string => {
-  const title = link.title || "";
-  return link.type === "notice" || link.url?.includes("/notice")
-    ? "공지사항"
-    : title;
+const ANNOUNCEMENT_COPY_COUNT = 6;
+
+const ProfileAnnouncementTicker: React.FC<{ settings: AnnouncementBannerSettings }> = ({ settings }) => {
+  const text = settings.text.trim();
+  const href = normalizeExternalUrl(settings.url);
+  const duration = getAnnouncementBannerDuration(settings);
+  const tickerStyle = {
+    backgroundColor: settings.backgroundColor,
+    color: settings.textColor,
+    '--linkzip-announcement-duration': `${duration}s`,
+  } as React.CSSProperties;
+
+  const ticker = (
+    <div
+      data-profile-announcement
+      className="linkzip-announcement-shell relative z-50 flex h-9 w-full shrink-0 items-center overflow-hidden sm:rounded-t-[2.5rem]"
+      style={tickerStyle}
+    >
+      <span className="sr-only">{text}</span>
+      <div className="linkzip-announcement-track" aria-hidden="true">
+        {[0, 1].map((groupIndex) => (
+          <div className="linkzip-announcement-group" key={groupIndex}>
+            {Array.from({ length: ANNOUNCEMENT_COPY_COUNT }).map((_, copyIndex) => (
+              <span className="linkzip-announcement-copy" key={copyIndex}>
+                <span>{text}</span>
+                <span className="linkzip-announcement-separator">✦</span>
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
+      <span className="linkzip-announcement-static" aria-hidden="true">{text}</span>
+    </div>
+  );
+
+  return href ? (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label={`${text}, 새 창에서 열기`}
+      className="linkzip-announcement-link block w-full shrink-0 outline-none"
+    >
+      {ticker}
+    </a>
+  ) : ticker;
 };
 
 const findSubscriptionBlock = (blocks: CustomLink[]): CustomLink | undefined => {
@@ -184,12 +244,12 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const profile = props.profile || store.profile;
   const templateType = props.templateType || store.templateType;
   const templateValue = props.templateValue || store.templateValue;
-  const socialLinks = props.socialLinks || store.socialLinks;
+  const socialLinks = limitProfileSocialLinks(props.socialLinks || store.socialLinks);
   const customLinks = props.customLinks || store.customLinks;
   const ownerUid = props.ownerUid || store.user?.uid;
   const recordLinkClick = (linkId: string) => {
     if (isPublic && ownerUid) {
-      void recordPublicLinkClick(ownerUid, linkId).catch((error) => {
+      void recordPublicLinkClick(ownerUid, profile.username, linkId).catch((error) => {
         console.warn('Unable to record link click:', error);
       });
     } else {
@@ -198,37 +258,11 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   };
   const isPublic = props.isPublic || false;
 
-  const getLinkDestination = (link: CustomLink) => {
-    const affiliateUrl = link.type === 'affiliate_product' ? link.affiliateProductConfig?.affiliateUrl : undefined;
-    const mapQuery = link.type === 'map' ? link.mapConfig?.query.trim() : undefined;
-    const rawUrl = affiliateUrl?.trim() || (mapQuery ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(mapQuery)}` : link.url?.trim()) || '';
-    const isGuestbook =
-      link.iconName === 'pen-tool' ||
-      link.title?.includes('방명록') ||
-      link.title?.toLowerCase().includes('guestbook') ||
-      rawUrl.includes('guestbook');
-    const isNotice =
-      link.type === 'notice' ||
-      link.iconName === 'megaphone' ||
-      link.title?.includes('공지') ||
-      link.title?.toLowerCase().includes('notice') ||
-      rawUrl.includes('notice');
-
-    if (isGuestbook) {
-      return { href: `/${profile.username || 'preview'}/guestbook`, isInternal: true };
-    }
-    if (isNotice) {
-      return { href: `/${profile.username || 'preview'}/notice`, isInternal: true };
-    }
-    if (rawUrl.match(/^https?:\/\//) || rawUrl.startsWith('/')) {
-      return { href: rawUrl, isInternal: rawUrl.startsWith('/') };
-    }
-    return { href: rawUrl ? `https://${rawUrl}` : '#', isInternal: false };
-  };
+  const getLinkDestination = (link: CustomLink) => resolveLinkDestination(link, profile.username || 'preview');
 
   const getPreviewLinkIcon = (link: CustomLink) => {
-    if (link.url?.includes('/guestbook') || link.title?.includes('방명록')) return getLinkIcon('book');
-    if (link.type === 'notice' || link.url?.includes('/notice')) return getLinkIcon('megaphone');
+    if (isGuestbookBlock(link)) return getLinkIcon(link.iconName || 'book');
+    if (isNoticeBlock(link)) return getLinkIcon(link.iconName || 'megaphone');
     if (link.type === 'donation') return HandHeart;
     if (link.type === 'file') return getLinkIcon(link.iconName || 'paperclip');
     return getLinkIcon(link.iconName);
@@ -360,6 +394,10 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   const buttonTextOpacity = usePresetDefaults ? presetDesign.buttonTextOpacity : (designSource.buttonTextOpacity ?? store.buttonTextOpacity);
   const fontFamily = usePresetDefaults ? presetDesign.fontFamily : (designSource.fontFamily || store.fontFamily);
   const titleFontFamily = usePresetDefaults ? presetDesign.titleFontFamily : (designSource.titleFontFamily ?? store.titleFontFamily);
+  const configuredPageTextWeight = props.design ? designSource.pageTextWeight : store.pageTextWeight;
+  const pageTextWeight = configuredPageTextWeight === 300 || configuredPageTextWeight === 700
+    ? configuredPageTextWeight
+    : undefined;
 
   useEffect(() => {
     ensureDesignFontLoaded(fontFamily);
@@ -746,6 +784,9 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
     ...(!isColor ? presetWallpaper : {}),
   };
   (containerStyle as React.CSSProperties & Record<'--linkzip-text-scale', number>)['--linkzip-text-scale'] = textScalePercent / 100;
+  if (pageTextWeight) {
+    (containerStyle as React.CSSProperties & Record<'--linkzip-text-weight', number>)['--linkzip-text-weight'] = pageTextWeight;
+  }
   if (effectiveBackgroundStyle === 'gradient') {
     containerStyle.backgroundImage = profileBackgroundGradients[backgroundGradient] || profileBackgroundGradients.sunset;
     containerStyle.backgroundColor = undefined;
@@ -872,7 +913,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   customButtonStyle.borderRadius = buttonRadiusMap[buttonRoundness];
   customButtonStyle.boxShadow = buttonShadowMap[buttonShadow];
 
-  const getCustomLinkStyle = (link: CustomLink): React.CSSProperties => {
+  const getCustomLinkStyle = (link: CustomLink): React.CSSProperties & { '--linkzip-link-text-weight'?: number } => {
     const style = link.customStyle;
 
     const backgroundColor = link.buttonColor || buttonColor;
@@ -890,7 +931,10 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
       ...(style?.fontFamily === 'mono' ? { fontFamily: 'monospace' } : {}),
       ...(style?.fontFamily && !['inherit', 'sans', 'serif', 'mono'].includes(style.fontFamily) ? { fontFamily: `'${style.fontFamily}', sans-serif` } : {}),
       ...(style?.fontSize ? { fontSize: `${style.fontSize}px` } : {}),
-      ...(style?.fontWeight ? { fontWeight: style.fontWeight } : {}),
+      ...(style?.fontWeight ? {
+        fontWeight: style.fontWeight,
+        '--linkzip-link-text-weight': style.fontWeight,
+      } : {}),
       ...(style?.borderColor ? { borderColor: style.borderColor } : {}),
       ...(buttonStyle !== 'solid' && style?.borderWidth !== undefined ? { borderWidth: `${style.borderWidth}px` } : {}),
     };
@@ -978,11 +1022,24 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
   }, [isProfileShareOpen, isPublic]);
 
   const shareUrl = `${window.location.origin}/${profile.username || "preview"}`;
+  const profileContactType = profile.profileContactType || 'email';
+  const showProfileContact = profile.showProfileContact ?? (profile.showEmail !== false);
+  const profileContactHref = normalizeExternalUrl(profile.profileContactUrl);
+  const profileContactLabel = profile.profileContactLabel?.trim()
+    || profile.profileContactUrl?.trim().replace(/^https?:\/\/(?:www\.)?/i, '').replace(/\/$/, '')
+    || (store.language === 'ko' ? '사이트 방문' : 'Visit website');
+  const announcementBanner = getAnnouncementBannerSettings(profile.announcementBanner);
+  const showAnnouncementBanner = shouldShowAnnouncementBanner(profile.announcementBanner);
   const subscriptionBlock = findSubscriptionBlock(customLinks);
-  const showStoreButton = STOREFRONT_AVAILABLE && profile.storefront?.enabled === true && profile.storefront.showOnProfile !== false;
+  const showStoreButton = STOREFRONT_AVAILABLE
+    && profile.storefront?.enabled === true
+    && profile.storefront.checkoutAvailability === 'internal'
+    && profile.storefront.sellerVerificationStatus === 'approved'
+    && profile.storefront.showOnProfile !== false;
   const storeUrl = `/${profile.username || "preview"}/shop`;
   const baseVisibleCustomLinks = customLinks.filter((block) => (
     block.isVisible !== false &&
+    (PRODUCT_SALES_AVAILABLE || !isProductSalesBlock(block)) &&
     (block.blockKind !== "store" || (STOREFRONT_AVAILABLE && (profile.storefront?.enabled === true || !isPublic)))
   ));
   const normalizedPageSearchQuery = pageSearchQuery.trim().toLocaleLowerCase();
@@ -1089,11 +1146,13 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
         className={clsx(
           containerClass,
           "linkzip-text-scale",
+          pageTextWeight && "linkzip-text-weight",
           isPublic
             ? "rounded-none sm:rounded-[2.5rem] sm:my-10 shadow-xl overflow-visible max-w-[480px] mx-auto"
             : ""
         )}
         data-text-scale={textScale}
+        data-text-weight={pageTextWeight || undefined}
         style={containerStyle}
       >
         {effectiveBackgroundStyle === 'video' && backgroundVideoUrl && (
@@ -1109,6 +1168,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
             style={{ filter: `blur(${backgroundVideoBlur}px)`, transform: `scale(${1 + backgroundVideoBlur / 160})` }}
           />
         )}
+        {showAnnouncementBanner && <ProfileAnnouncementTicker settings={announcementBanner} />}
         {pageStickers.map((pageSticker, index) => {
           const dragPosition = stickerDragPositions[pageSticker.id];
           const stickerX = dragPosition?.x ?? pageSticker.x;
@@ -1191,7 +1251,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
           className={clsx(
             "w-full flex justify-between items-center p-4 z-30",
             profile.profileLayout === "banner"
-              ? "absolute top-0 left-0 right-0"
+              ? clsx("absolute left-0 right-0", showAnnouncementBanner ? "top-9" : "top-0")
               : "relative"
           )}
         >
@@ -1384,8 +1444,8 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
             </p>
           )}
 
-          {/* Plain contact email; clicking still copies the address. */}
-          {profile.showEmail !== false && profile.email && (
+          {/* The compact profile contact can copy an email or open a website. */}
+          {showProfileContact && profileContactType === 'email' && profile.email && (
             <button
               type="button"
               onClick={handleCopyEmail}
@@ -1407,10 +1467,28 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
               <span className="sr-only" aria-live="polite">{emailCopied ? "복사됨" : ""}</span>
             </button>
           )}
+          {showProfileContact && profileContactType === 'link' && profileContactHref && (
+            <a
+              href={profileContactHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={clsx(
+                "group -my-3 inline-flex min-h-11 max-w-full cursor-pointer items-center gap-1.5 px-2 py-3 text-xs font-semibold shadow-none transition-opacity hover:opacity-100",
+                textClass,
+                "opacity-80"
+              )}
+              title={profileContactLabel}
+              aria-label={`${profileContactLabel}, 새 창에서 열기`}
+            >
+              <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="max-w-[18rem] truncate">{profileContactLabel}</span>
+              <ExternalLink className="h-3 w-3 shrink-0 opacity-45 transition-opacity group-hover:opacity-100" aria-hidden="true" />
+            </a>
+          )}
 
           {/* Social Icons */}
           {socialLinks.length > 0 && (
-            <div className="flex gap-4 mb-8 flex-wrap justify-center items-center">
+            <div className="mb-8 flex flex-wrap items-center justify-center gap-2">
               {socialLinks.map((link) => {
                 const Icon = getLinkIcon(link.platform);
                 const targetUrl = link.url || "#";
@@ -1479,6 +1557,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   : false;
                 const collectionLinks = (block.links || []).filter((link) =>
                   link.isVisible !== false &&
+                  (PRODUCT_SALES_AVAILABLE || !isProductSalesBlock(link)) &&
                   (link.blockKind !== "store" || (STOREFRONT_AVAILABLE && (profile.storefront?.enabled === true || !isPublic))) &&
                   (link.type !== 'map' || Boolean(link.mapConfig?.query.trim())) &&
                   (!normalizedPageSearchQuery || collectionTitleMatchesSearch || blockMatchesPageSearch(link))
@@ -1547,7 +1626,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                                     )}
                                   </span>
                                   {link.title && link.title !== '이미지 링크' && (
-                                    <div className="image-card-caption flex min-h-14 items-center justify-center px-3 py-2 text-center text-sm font-black leading-tight">{link.title}</div>
+                                    <div className="image-card-caption flex min-h-12 items-center justify-center px-2 py-2 text-center text-sm font-black leading-tight">{link.title}</div>
                                   )}
                                 </a>
                               );
@@ -1631,7 +1710,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                                   )}
                                 </span>
                                 {link.title && link.title !== '이미지 링크' && (
-                                  <div className={clsx("image-card-caption flex min-h-14 items-center justify-center px-2 py-2 text-center font-black leading-tight", block.collectionColumns === 3 ? "text-[13px]" : "text-[15px]")}>{link.title}</div>
+                                  <div className={clsx("image-card-caption flex min-h-12 items-center justify-center px-2 py-2 text-center font-black leading-tight", block.collectionColumns === 3 ? "text-[13px]" : "text-[15px]")}>{link.title}</div>
                                 )}
                               </a>
                             );
@@ -1733,7 +1812,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                                   )}
                                 </div>
                                 {link.title && link.title !== '이미지 링크' && (
-                                  <div className="image-card-caption flex min-h-14 items-center justify-center px-5 py-3 text-center text-sm font-bold">{link.title}</div>
+                                  <div className="image-card-caption flex min-h-12 items-center justify-center px-3 py-2 text-center text-sm font-bold leading-tight">{link.title}</div>
                                 )}
                               </a>
                             );
@@ -1795,17 +1874,14 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                 (!block.thumbnailType && block.icon);
               const usesDefaultFileIcon =
                 block.type === "file" && !block.icon && !block.iconName;
-              const isNoticeBlock =
-                block.type === "notice" ||
-                block.url?.includes("/notice") ||
-                block.title?.includes("공지");
+              const isNoticeLinkBlock = isNoticeBlock(block);
               const isIcon =
-                !isNoticeBlock && (
+                !isNoticeLinkBlock && (
                   block.thumbnailType === "icon" ||
                   (!block.thumbnailType && block.iconName) ||
                   usesDefaultFileIcon
                 );
-              const isNone = !isNoticeBlock && block.thumbnailType === "none" && !usesDefaultFileIcon;
+              const isNone = !isNoticeLinkBlock && block.thumbnailType === "none" && !usesDefaultFileIcon;
               const IconComp = getPreviewLinkIcon(block);
 
               if (block.type === 'image') {
@@ -1846,9 +1922,8 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                       )}
                     </div>
                     {hasCaption && (
-                      <div className="image-card-caption flex min-h-14 items-center justify-between gap-3 px-5 py-3">
-                        <span className="min-w-0 flex-1 line-clamp-2 whitespace-normal text-center text-[15px] font-bold leading-tight">{block.title}</span>
-                        <EllipsisVertical className="h-5 w-5 shrink-0 opacity-55" />
+                      <div className="image-card-caption flex min-h-12 items-center justify-center px-3 py-2">
+                        <span className="w-full line-clamp-2 whitespace-normal text-center text-[15px] font-bold leading-tight">{block.title}</span>
                       </div>
                     )}
                   </a>
@@ -1875,7 +1950,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                       <span className="flex-1 text-center font-bold text-[15px]">{block.donationConfig?.mainText || block.donationConfig?.buttonText || block.title || "도네이션"}</span>
                       <span aria-hidden="true" className="h-9 w-9 shrink-0" />
                     </button>
-                    <DonationFeed ownerUid={ownerUid} blockId={block.id} style={getCustomLinkStyle(block)} />
+                    <DonationFeed ownerUid={ownerUid} targetUsername={profile.username} blockId={block.id} style={getCustomLinkStyle(block)} />
                   </div>
                 );
               }
@@ -2158,6 +2233,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                     key={block.id}
                     block={block}
                     config={config}
+                    targetUsername={profile.username}
                     ownerUid={ownerUid}
                     previewBlockId={block.id}
                     style={getCustomLinkStyle(block)}
@@ -2371,7 +2447,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                     target={destination.isInternal ? "_self" : "_blank"}
                     rel="noopener noreferrer"
                     onClick={(event) => {
-                      if (isNoticeBlock) handleOpenNotice(event, block);
+                      if (isNoticeLinkBlock) handleOpenNotice(event, block);
                       else recordLinkClick(block.id);
                     }}
                     className={clsx('group block w-full overflow-hidden transition-transform hover:-translate-y-0.5', shadowClass, 'rounded-xl', buttonSurfaceClass)}
@@ -2389,11 +2465,11 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                         <span className="flex h-full w-full items-center justify-center px-6 text-center text-sm font-bold opacity-50">이미지를 추가해 주세요</span>
                       )}
                     </span>
-                    <span className="image-card-caption relative flex min-h-14 items-center justify-center px-12 py-3">
-                      <span className="w-full line-clamp-2 whitespace-normal text-center text-[15px] font-bold leading-tight">{getPreviewLinkTitle(block) || '링크 제목'}</span>
+                    <span className="image-card-caption relative flex min-h-12 items-center justify-center px-3 py-2">
+                      <span className="w-full line-clamp-2 whitespace-normal text-center text-[15px] font-bold leading-tight">{getLinkPresentationTitle(block) || '링크 제목'}</span>
                     </span>
                   </a>
-                  <button type="button" onClick={(event) => handleOpenShareModal(event, block)} className="absolute bottom-1.5 right-2 z-10 flex h-11 w-11 items-center justify-center rounded-full transition hover:bg-black/10" aria-label={`${block.title || '링크'} 공유`} title="링크 공유">
+                  <button type="button" onClick={(event) => handleOpenShareModal(event, block)} className="absolute right-2 top-2 z-10 flex h-11 w-11 items-center justify-center rounded-full bg-white/80 text-gray-800 shadow-sm backdrop-blur-sm transition hover:bg-white" aria-label={`${block.title || '링크'} 공유`} title="링크 공유">
                     <EllipsisVertical className="h-4 w-4 opacity-55" />
                   </button>
                   </div>
@@ -2407,7 +2483,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                   target={destination.isInternal ? "_self" : "_blank"}
                   rel="noopener noreferrer"
                   onClick={(event) => {
-                    if (isNoticeBlock) handleOpenNotice(event, block);
+                    if (isNoticeLinkBlock) handleOpenNotice(event, block);
                     else recordLinkClick(block.id);
                   }}
                   className={clsx(buttonClass, "relative min-h-[68px]")}
@@ -2431,7 +2507,7 @@ const LinkTreePreview: React.FC<LinkTreePreviewProps> = (props) => {
                     </div>
                   )}
                   <span className="pointer-events-none absolute inset-x-16 top-1/2 line-clamp-2 -translate-y-1/2 whitespace-normal text-center font-bold leading-tight text-[15px]">
-                    {getPreviewLinkTitle(block) || "링크 제목"}
+                    {getLinkPresentationTitle(block) || "링크 제목"}
                   </span>
                 </a>
                 <button

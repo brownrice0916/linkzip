@@ -9,6 +9,7 @@ import {
   BETA_SHARED_FILE_OWNER_DOWNLOADS_PER_DAY,
   BETA_SHARED_FILE_UPLOAD_BYTES_PER_DAY,
   PLAN_ENTITLEMENTS,
+  instagramDmAddonCreditsForUser,
   resolveActiveMembershipPlan,
   sharedFileBytesForUser,
   sharedFileDownloadsPerDayForUser,
@@ -16,18 +17,21 @@ import {
 
 test("server plan limits match the paid product policy", () => {
   assert.equal(PLAN_ENTITLEMENTS.basic.maxProfiles, 1);
-  assert.equal(PLAN_ENTITLEMENTS.standard.maxProfiles, 3);
-  assert.equal(PLAN_ENTITLEMENTS.premium.maxProfiles, 5);
+  assert.equal(PLAN_ENTITLEMENTS.standard.maxProfiles, 1);
+  assert.equal(PLAN_ENTITLEMENTS.premium.maxProfiles, 3);
   assert.equal(PLAN_ENTITLEMENTS.basic.maxBlocksPerProfile, null);
   assert.equal(PLAN_ENTITLEMENTS.standard.maxBlocksPerProfile, null);
   assert.equal(PLAN_ENTITLEMENTS.premium.maxBlocksPerProfile, null);
   assert.equal(PLAN_ENTITLEMENTS.basic.maxProductsPerProfile, null);
   assert.equal(PLAN_ENTITLEMENTS.standard.maxProductsPerProfile, null);
   assert.equal(PLAN_ENTITLEMENTS.premium.maxProductsPerProfile, null);
-  assert.equal(PLAN_ENTITLEMENTS.basic.maxInstagramRules, null);
-  assert.equal(PLAN_ENTITLEMENTS.standard.maxInstagramRules, null);
-  assert.equal(PLAN_ENTITLEMENTS.premium.maxInstagramRules, null);
-  assert.equal(PLAN_ENTITLEMENTS.basic.maxInstagramDeliveriesPerMonth, null);
+  assert.equal(PLAN_ENTITLEMENTS.basic.maxInstagramRules, 1);
+  assert.equal(PLAN_ENTITLEMENTS.standard.maxInstagramRules, 5);
+  assert.equal(PLAN_ENTITLEMENTS.premium.maxInstagramRules, 100);
+  assert.equal(PLAN_ENTITLEMENTS.basic.maxInstagramDeliveriesPerMonth, 100);
+  assert.equal(PLAN_ENTITLEMENTS.standard.maxInstagramDeliveriesPerMonth, 500);
+  assert.equal(PLAN_ENTITLEMENTS.premium.maxInstagramDeliveriesPerMonth, 2_000);
+  assert.equal(PLAN_ENTITLEMENTS.basic.canUseCustomerForms, true);
   assert.equal(PLAN_ENTITLEMENTS.basic.salesFeePercent, 5);
   assert.equal(PLAN_ENTITLEMENTS.standard.salesFeePercent, 2);
   assert.equal(PLAN_ENTITLEMENTS.premium.salesFeePercent, 0);
@@ -40,6 +44,18 @@ test("server plan limits match the paid product policy", () => {
   assert.equal(PLAN_ENTITLEMENTS.standard.maxAnimatedStickers, 3);
   assert.equal(PLAN_ENTITLEMENTS.premium.maxPageStickers, 15);
   assert.equal(PLAN_ENTITLEMENTS.premium.maxAnimatedStickers, 5);
+});
+
+test("DM add-on credits apply only before their expiry", () => {
+  const now = Date.parse("2026-09-01T00:00:00.000Z");
+  assert.equal(instagramDmAddonCreditsForUser({
+    instagramDmAddonCredits: 2_000,
+    instagramDmAddonExpiresAt: Timestamp.fromDate(new Date("2026-09-30T00:00:00.000Z")),
+  }, now), 2_000);
+  assert.equal(instagramDmAddonCreditsForUser({
+    instagramDmAddonCredits: 2_000,
+    instagramDmAddonExpiresAt: Timestamp.fromDate(new Date("2026-08-31T00:00:00.000Z")),
+  }, now), 0);
 });
 
 test("server rejects expired memberships", () => {

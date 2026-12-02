@@ -14,9 +14,11 @@ import {
 import { FaInstagram } from 'react-icons/fa';
 import { KakaoAlimtalkWizardModal } from './KakaoAlimtalkWizardModal';
 import { InstagramDmRuleCreateWizardModal } from './InstagramDmRuleCreateWizardModal';
+import { KakaoAlimtalkPanel } from './KakaoAlimtalkPanel';
 import { ConfirmActionButton } from '../ui/ConfirmActionButton';
 import clsx from 'clsx';
-import { entitlementsForPlan } from '../../domain/membershipPlans';
+import { entitlementsForMember } from '../../domain/membershipPlans';
+import { requestUpgradePrompt } from '../UpgradePromptHost';
 import {
   disconnectInstagramConnection,
   getInstagramConnection,
@@ -25,27 +27,23 @@ import {
   startInstagramConnection,
 } from '../../services/instagramService';
 
-// Temporary product switch. Keep connected accounts and saved rules intact
-// while preventing status sync, rule edits, and new OAuth connections.
-// Paused unless explicitly opted in, so a build that forgets about this flag
-// ships the safe state. Set VITE_INSTAGRAM_DM_AUTOMATION=on in
-// .env.development.local to exercise the flow locally (recording the Meta
-// review screencast, debugging). Deliberately not .env.local: Vite loads that
-// one in every mode, production builds included.
+// Keep an emergency product switch without hiding the feature by default.
+// Set VITE_INSTAGRAM_DM_AUTOMATION=off for a build that must temporarily stop
+// new OAuth connections, status sync, and rule edits while preserving existing
+// connections and saved rules.
 const INSTAGRAM_DM_AUTOMATION_PAUSED =
-  import.meta.env.VITE_INSTAGRAM_DM_AUTOMATION !== 'on';
-
-// The Meta reviewer signs in as an ordinary user, so the pause overlay would
-// hide the exact feature under review. Unlocking per account keeps the build
-// flag paused for everyone else instead of shipping the feature to all users
-// for the length of the review. This only affects what the dashboard renders --
-// the callable functions were never gated on the flag.
-const INSTAGRAM_DM_AUTOMATION_REVIEWERS = ['brownrice0916@naver.com'];
+  import.meta.env.VITE_INSTAGRAM_DM_AUTOMATION === 'off';
 const KAKAO_ALIMTALK_AVAILABLE = false;
 
 export const MarketingEditor: React.FC = () => {
   const state = useStore();
-  const planEntitlements = entitlementsForPlan(state.membershipPlan);
+  const profileId = state.activeProfileId;
+  const ownerUid = state.user?.uid;
+  const isCurrentProfile = () => {
+    const current = useStore.getState();
+    return current.activeProfileId === profileId && current.user?.uid === ownerUid;
+  };
+  const planEntitlements = entitlementsForMember(state.membershipPlan, state.membershipGrant);
   const { 
     instagramAccount, 
     dmRules, 
@@ -73,10 +71,21 @@ export const MarketingEditor: React.FC = () => {
   const [monthlyDmUsage, setMonthlyDmUsage] = useState(0);
   const [monthlyDmLimit, setMonthlyDmLimit] = useState(planEntitlements.maxInstagramDeliveriesPerMonth);
   const instagramStatusLoaded = useRef(false);
-  const automationPaused = INSTAGRAM_DM_AUTOMATION_PAUSED
-    && !INSTAGRAM_DM_AUTOMATION_REVIEWERS.includes((state.user?.email ?? '').trim().toLowerCase());
+  const automationPaused = INSTAGRAM_DM_AUTOMATION_PAUSED;
 
   useEffect(() => {
+    instagramStatusLoaded.current = false;
+    const returnProfileId = new URLSearchParams(window.location.search).get('profileId');
+    if (returnProfileId && returnProfileId !== profileId
+      && useStore.getState().profileWorkspaces.some((workspace) => workspace.id === returnProfileId)) {
+      useStore.getState().switchProfileWorkspace(returnProfileId);
+      return;
+    }
+    useStore.setState({ instagramAccount: '', dmRules: [] });
+    setInstagramProfile({ name: '', profilePictureUrl: '' });
+    setInstagramConnectionIssue('');
+    setRulesSaveState('idle');
+    setRulesSaveError('');
     if (automationPaused) {
       setIsInstagramLoading(false);
       return;
@@ -85,13 +94,9 @@ export const MarketingEditor: React.FC = () => {
     const loadConnection = async () => {
       setIsInstagramLoading(true);
       setInstagramError('');
-      // Blank until the server answers. Anything still in the store is from a
-      // previous session and showing it makes rules the account no longer has
-      // look live -- which is what used to happen right after reconnecting.
-      useStore.setState({ instagramAccount: '', dmRules: [] });
       try {
-        const status = await getInstagramConnection();
-        if (!active) return;
+        const status = await getInstagramConnection(profileId);
+        if (!active || !isCurrentProfile()) return;
         setMonthlyDmUsage(status.monthlyUsage || 0);
         setMonthlyDmLimit(status.monthlyLimit ?? planEntitlements.maxInstagramDeliveriesPerMonth);
         if (status.connected) {
@@ -110,13 +115,19 @@ export const MarketingEditor: React.FC = () => {
           } else {
             setInstagramConnectionIssue('');
           }
+        } else if (status.disconnectedReason === 'instagram_account_reassigned') {
+          setInstagramConnectionIssue(
+            `@${status.previousUsername || '연결했던 인스타그램 계정'}이 다른 LinkZip 프로필에 연결되어 이 프로필의 자동화가 중지되었습니다. 저장된 규칙은 남아 있으며, 이 프로필에서 다시 연동하면 복원됩니다.`,
+          );
+        } else {
+          setInstagramConnectionIssue('');
         }
         let loadedRules = status.connected ? status.rules || [] : [];
         if (status.connected && loadedRules.some((rule) => (
           rule.targetMode !== 'next' && rule.postIds?.length && !rule.postThumbnailUrl
         ))) {
           try {
-            const media = await listInstagramMedia();
+            const media = await listInstagramMedia(profileId);
             const mediaById = new Map(media.map((item) => [item.id, item]));
             loadedRules = loadedRules.map((rule) => {
               const post = rule.postIds?.[0] ? mediaById.get(rule.postIds[0]) : undefined;
@@ -130,6 +141,7 @@ export const MarketingEditor: React.FC = () => {
             console.warn('Failed to load Instagram thumbnails', mediaError);
           }
         }
+        if (!active || !isCurrentProfile()) return;
         setInstagramProfile(status.connected
           ? { name: status.name || '', profilePictureUrl: status.profilePictureUrl || '' }
           : { name: '', profilePictureUrl: '' });
@@ -148,30 +160,34 @@ export const MarketingEditor: React.FC = () => {
           window.history.replaceState({}, '', window.location.pathname);
         }
       } catch (error) {
-        if (!active) return;
+        if (!active || !isCurrentProfile()) return;
         setInstagramError(
           error instanceof Error && error.message !== 'internal'
             ? error.message
             : '인스타그램 연결 서버를 확인하지 못했습니다.',
         );
       } finally {
-        if (active) setIsInstagramLoading(false);
+        if (active && isCurrentProfile()) setIsInstagramLoading(false);
       }
     };
     void loadConnection();
     return () => { active = false; };
-  }, [automationPaused, planEntitlements.maxInstagramDeliveriesPerMonth]);
+  }, [automationPaused, ownerUid, profileId, planEntitlements.maxInstagramDeliveriesPerMonth]);
 
   useEffect(() => {
     if (automationPaused) return;
     if (!instagramStatusLoaded.current || !instagramAccount) return;
+    let active = true;
     const timeout = window.setTimeout(async () => {
+      if (!isCurrentProfile()) return;
       setRulesSaveState('saving');
       setRulesSaveError('');
       try {
-        await saveInstagramRules(dmRules);
+        await saveInstagramRules(profileId, dmRules);
+        if (!active || !isCurrentProfile()) return;
         setRulesSaveState('idle');
       } catch (error) {
+        if (!active || !isCurrentProfile()) return;
         console.error('Failed to save Instagram automation rules', error);
         setRulesSaveState('error');
         const rawMessage = error instanceof Error ? error.message : '';
@@ -186,15 +202,15 @@ export const MarketingEditor: React.FC = () => {
         );
       }
     }, 650);
-    return () => window.clearTimeout(timeout);
-  }, [automationPaused, dmRules, instagramAccount]);
+    return () => { active = false; window.clearTimeout(timeout); };
+  }, [automationPaused, ownerUid, profileId, dmRules, instagramAccount]);
 
   const handleInstagramConnect = async () => {
     if (automationPaused) return;
     setIsInstagramLoading(true);
     setInstagramError('');
     try {
-      await startInstagramConnection();
+      await startInstagramConnection(profileId);
     } catch (error) {
       setInstagramError(
         error instanceof Error && error.message !== 'internal'
@@ -210,12 +226,15 @@ export const MarketingEditor: React.FC = () => {
     setIsInstagramLoading(true);
     setInstagramError('');
     try {
-      await disconnectInstagramConnection();
+      await disconnectInstagramConnection(profileId);
+      if (!isCurrentProfile()) return;
+      instagramStatusLoaded.current = false;
       setInstagramProfile({ name: '', profilePictureUrl: '' });
       // Disconnecting deletes the connection document, rules included, so the
       // store must not keep showing them.
       useStore.setState({ instagramAccount: '', dmRules: [] });
     } catch (error) {
+      if (!isCurrentProfile()) return;
       // 'internal' is what a callable reports for anything it did not raise as an
       // HttpsError -- a network failure included -- and showing that bare word
       // reads like a glitch rather than an answer.
@@ -225,7 +244,7 @@ export const MarketingEditor: React.FC = () => {
           : '연동을 해제하지 못했습니다. 잠시 후 다시 시도해주세요.',
       );
     } finally {
-      setIsInstagramLoading(false);
+      if (isCurrentProfile()) setIsInstagramLoading(false);
     }
   };
   
@@ -240,6 +259,19 @@ export const MarketingEditor: React.FC = () => {
   const showInstagramAvatar = Boolean(
     instagramAccount && instagramProfile.profilePictureUrl && !isProfileImageBroken,
   );
+  const instagramRuleLimit = planEntitlements.maxInstagramRules;
+  const instagramRuleLimitReached = instagramRuleLimit !== null && dmRules.length >= instagramRuleLimit;
+  const monthlyDmLimitReached = monthlyDmLimit !== null && monthlyDmUsage >= monthlyDmLimit;
+  const monthlyDmNearLimit = monthlyDmLimit !== null && monthlyDmUsage >= Math.ceil(monthlyDmLimit * 0.8);
+  const showInstagramUpgradePrompt = state.membershipPlan !== 'premium'
+    && (instagramRuleLimitReached || monthlyDmNearLimit);
+  const openInstagramUpgradePrompt = () => requestUpgradePrompt({
+    featureLabel: '인스타그램 DM 자동화',
+    title: monthlyDmLimitReached ? '이번 달 자동 DM 한도를 모두 사용했어요' : '더 많은 고객에게 자동으로 답장하세요',
+    description: state.membershipPlan === 'basic'
+      ? '크리에이터 플랜은 자동화 규칙 5개와 월 500건의 DM 발송을 제공합니다.'
+      : '비즈니스 플랜은 자동화 규칙 100개와 월 2,000건의 DM 발송을 제공합니다.',
+  });
 
   return (
     <div className="space-y-6 animate-fade-in pb-20 font-sans max-w-4xl">
@@ -284,7 +316,8 @@ export const MarketingEditor: React.FC = () => {
                     : "⚪ 연동 필요"}
                 </span>
               </h3>
-              <p className="text-xs text-gray-500 font-medium">특정 키워드가 포함된 댓글이나 DM에 설정한 답장 메시지와 링크를 자동으로 즉시 발송합니다.</p>
+              <p className="text-xs text-gray-500 font-medium">특정 키워드가 포함된 댓글에 설정한 답장 메시지와 링크를 DM으로 자동 발송합니다.</p>
+              <p className="mt-1 text-[10px] font-bold text-gray-400">연동과 DM 규칙은 현재 프로필에만 저장됩니다. 다른 프로필에서는 인스타그램 계정을 별도로 연동해주세요.</p>
             </div>
           </div>
 
@@ -310,10 +343,14 @@ export const MarketingEditor: React.FC = () => {
 
             <button
               onClick={() => {
+                if (instagramRuleLimitReached) {
+                  openInstagramUpgradePrompt();
+                  return;
+                }
                 setEditingInstagramRule(null);
                 setIsInstagramRuleWizardOpen(true);
               }}
-              disabled={!instagramAccount || isInstagramLoading || (planEntitlements.maxInstagramRules !== null && dmRules.length >= planEntitlements.maxInstagramRules)}
+              disabled={!instagramAccount || isInstagramLoading}
               className="px-4 py-2.5 bg-black hover:bg-gray-800 disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-xs"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -325,13 +362,27 @@ export const MarketingEditor: React.FC = () => {
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="rounded-2xl bg-gray-50 px-4 py-3">
             <p className="text-[10px] font-black text-gray-400">자동화 규칙</p>
-            <p className="mt-1 text-sm font-black text-gray-900">{dmRules.length} / 무제한</p>
+            <p className="mt-1 text-sm font-black text-gray-900">{dmRules.length} / {instagramRuleLimit === null ? '무제한' : `${instagramRuleLimit}개`}</p>
           </div>
           <div className="rounded-2xl bg-gray-50 px-4 py-3">
             <p className="text-[10px] font-black text-gray-400">이번 달 DM 발송</p>
             <p className="mt-1 text-sm font-black text-gray-900">{monthlyDmUsage.toLocaleString()} / {monthlyDmLimit === null ? '무제한' : `${monthlyDmLimit.toLocaleString()}건`}</p>
           </div>
         </div>
+
+        {showInstagramUpgradePrompt && (
+          <div className="flex flex-col gap-3 rounded-2xl border-2 border-[#171714] bg-[#fff2c7] p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="text-sm font-black text-[#171714]">
+                {monthlyDmLimitReached
+                  ? `이번 달 ${monthlyDmUsage.toLocaleString()}건을 모두 발송했어요.`
+                  : `이번 달 자동 DM을 ${monthlyDmUsage.toLocaleString()}건 발송했어요.`}
+              </p>
+              <p className="mt-1 text-[11px] font-bold leading-5 text-[#6d5d32]">한도를 높이면 댓글과 DM에서 들어오는 고객을 계속 놓치지 않고 응대할 수 있어요.</p>
+            </div>
+            <button type="button" onClick={openInstagramUpgradePrompt} className="shrink-0 cursor-pointer rounded-xl bg-[#171714] px-4 py-2.5 text-xs font-black text-white">한도 늘리기</button>
+          </div>
+        )}
 
         {instagramError && (
           <div role="alert" className="px-4 py-3 rounded-xl border border-red-200 bg-red-50 text-xs font-bold text-red-700">
@@ -399,6 +450,11 @@ export const MarketingEditor: React.FC = () => {
                     {rule.targetMode === 'next' && (
                       <span className="rounded-full bg-[#FFDA44] px-2 py-0.5 text-[10px] font-black text-black">
                         NEXT · 다음 게시물 대기
+                      </span>
+                    )}
+                    {rule.requireFollower && (
+                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-black text-emerald-700">
+                        팔로워 확인형
                       </span>
                     )}
                     <span className={clsx(
@@ -479,9 +535,11 @@ export const MarketingEditor: React.FC = () => {
 
       </div>
 
-      {/* 2. Kakao Alimtalk & Customer Marketing Card */}
+      <KakaoAlimtalkPanel />
+
+      {/* Legacy mock panel kept out of the UI until its old stored settings are migrated. */}
       <div
-        className="relative overflow-hidden bg-white p-6 sm:p-8 rounded-3xl border border-gray-200 shadow-2xs space-y-6"
+        className="hidden relative overflow-hidden bg-white p-6 sm:p-8 rounded-3xl border border-gray-200 shadow-2xs space-y-6"
         aria-disabled="true"
       >
         {KAKAO_ALIMTALK_AVAILABLE && <div className="contents">

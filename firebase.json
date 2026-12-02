@@ -110,6 +110,13 @@
         }
       },
       {
+        "source": "/api/toss/payouts/webhook",
+        "function": {
+          "functionId": "tossPayoutWebhook",
+          "region": "asia-northeast3"
+        }
+      },
+      {
         "source": "/api/meta/instagram/webhook",
         "function": {
           "functionId": "metaInstagramWebhook",

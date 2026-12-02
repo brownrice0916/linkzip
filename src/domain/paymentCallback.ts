@@ -25,3 +25,12 @@ export const parseTossPaymentCallback = (
   if (!/^\d+$/.test(amountText) || !Number.isSafeInteger(amount) || amount <= 0) return null;
   return { paymentKey, orderId, amount };
 };
+
+const tossCallbackParameters = ['paymentKey', 'orderId', 'amount', 'authKey', 'customerKey', 'paymentType'];
+
+export const redactTossCallbackUrl = (href: string): string => {
+  const url = new URL(href);
+  tossCallbackParameters.forEach((name) => url.searchParams.delete(name));
+  const query = url.searchParams.toString();
+  return `${url.pathname}${query ? `?${query}` : ''}${url.hash}`;
+};

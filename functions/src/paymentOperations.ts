@@ -9,6 +9,59 @@ export interface RefundPlan {
   nextStatus: "PARTIALLY_REFUNDED" | "REFUNDED";
 }
 
+export type TossSecretRole = "default" | "sales" | "billing";
+
+export function tossSecretRoleForPayment(input: {kind?: unknown; paymentProvider?: unknown}): TossSecretRole {
+  if (input.paymentProvider === "toss_billing") return "billing";
+  if (input.kind === "sales" || input.kind === "donation") return "sales";
+  return "default";
+}
+
+export function assertPaymentCallbackMatchesOrder(input: {
+  localStatus: unknown;
+  localAmount: unknown;
+  callbackAmount: unknown;
+  storedPaymentKey?: unknown;
+  pendingPaymentKey?: unknown;
+  callbackPaymentKey: string;
+}): "start-confirmation" | "resume-confirmation" | "return-paid" {
+  if (!Number.isSafeInteger(input.localAmount) || input.localAmount !== input.callbackAmount) {
+    throw new Error("AMOUNT_MISMATCH");
+  }
+  if (input.localStatus === "PAID") {
+    if (input.storedPaymentKey !== input.callbackPaymentKey) throw new Error("PAYMENT_KEY_MISMATCH");
+    return "return-paid";
+  }
+  if (input.localStatus === "CONFIRMING") {
+    if (input.pendingPaymentKey !== input.callbackPaymentKey) throw new Error("PAYMENT_KEY_MISMATCH");
+    return "resume-confirmation";
+  }
+  if (input.localStatus === "READY") return "start-confirmation";
+  throw new Error("ORDER_INVALID_STATUS");
+}
+
+const UNCERTAIN_CONFIRMATION_CODES = new Set([
+  "ALREADY_PROCESSED_PAYMENT",
+  "PROVIDER_ERROR",
+  "FAILED_INTERNAL_SYSTEM_PROCESSING",
+  "UNKNOWN_PAYMENT_ERROR",
+]);
+
+export const isTossConfirmationOutcomeUncertain = (httpStatus: number, errorCode: unknown) =>
+  httpStatus === 429 || httpStatus >= 500 || UNCERTAIN_CONFIRMATION_CODES.has(String(errorCode || ""));
+
+export function providerPaymentMatches(input: {
+  orderId: string;
+  amount: number;
+  paymentKey: string;
+  provider: Record<string, unknown>;
+}): boolean {
+  return input.provider.orderId === input.orderId
+    && input.provider.totalAmount === input.amount
+    && input.provider.paymentKey === input.paymentKey
+    && input.provider.status === "DONE";
+}
+
 export function planPaymentRefund(input: {
   paidAmount: unknown;
   refundedAmount: unknown;
@@ -56,6 +109,8 @@ export function decidePaymentReconciliation(input: {
   providerOrderId: unknown;
   providerTotalAmount: unknown;
   providerStatus: unknown;
+  localPaymentKey?: unknown;
+  providerPaymentKey?: unknown;
   providerCancels?: unknown;
 }): PaymentReconciliationDecision {
   const localAmount = Number(input.localAmount);
@@ -64,6 +119,10 @@ export function decidePaymentReconciliation(input: {
   }
   if (input.providerOrderId !== input.orderId || Number(input.providerTotalAmount) !== localAmount) {
     return {action: "manual-review", reason: "provider-order-mismatch"};
+  }
+  if (typeof input.localPaymentKey === "string" && input.localPaymentKey
+    && input.providerPaymentKey !== input.localPaymentKey) {
+    return {action: "manual-review", reason: "provider-payment-key-mismatch"};
   }
 
   const providerStatus = String(input.providerStatus || "");

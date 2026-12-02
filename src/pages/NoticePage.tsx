@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Calendar, Check, ChevronDown, Copy, FileText } from 'lucide-react';
 import { useStore, type CustomLink, type NoticeConfig, type UserProfile } from '../store/useStore';
 import { resolveUserByUsername } from '../services/userService';
+import { isNoticeBlock } from '../domain/linkBehavior';
 
 type DisplayNotice = NoticeConfig & { key: string };
 
@@ -11,7 +12,7 @@ const getNoticeEntries = (links: CustomLink[]): DisplayNotice[] => {
 
   const visit = (items: CustomLink[]) => {
     items.forEach((block) => {
-      if (block.type === 'notice' || block.iconName === 'megaphone' || block.url?.includes('/notice')) {
+      if (isNoticeBlock(block)) {
         const notices = block.notices?.length
           ? block.notices
           : block.noticeConfig

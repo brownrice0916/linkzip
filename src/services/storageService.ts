@@ -1,6 +1,7 @@
 import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { app, storage } from '../lib/firebase';
+import { isE2ERuntime } from '../lib/e2eRuntime';
 
 const safeFileName = (name: string) => name.replace(/[^a-zA-Z0-9._-]/g, '_');
 
@@ -153,6 +154,7 @@ export async function uploadPrivateDigitalProductFile(uid: string, file: File): 
     throw new Error('디지털 파일은 100MB 이하만 업로드할 수 있습니다.');
   }
   const path = `digital-products/${uid}/${Date.now()}_${safeFileName(file.name)}`;
+  if (isE2ERuntime) return path;
   await uploadBytes(ref(storage, path), file, {
     contentType: file.type || 'application/octet-stream',
     cacheControl: 'private,no-store',

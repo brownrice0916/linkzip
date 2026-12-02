@@ -5,6 +5,7 @@ import {
   onSnapshot,
   query,
   updateDoc,
+  where,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
@@ -39,10 +40,11 @@ export async function sendAnonymousMessage(
 
 export function subscribeToAnonymousMessages(
   ownerUid: string,
+  targetUsername: string,
   onMessages: (messages: AnonymousMessage[]) => void,
   onError: (error: Error) => void,
 ): Unsubscribe {
-  return onSnapshot(query(messagesCollection(ownerUid)), (snapshot) => {
+  return onSnapshot(query(messagesCollection(ownerUid), where('targetUsername', '==', targetUsername)), (snapshot) => {
     const messages = snapshot.docs.map((item) => ({
       id: item.id,
       blockId: item.data().blockId || '',

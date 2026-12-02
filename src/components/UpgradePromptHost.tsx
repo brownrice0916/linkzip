@@ -26,7 +26,7 @@ const UpgradePromptHost: React.FC = () => {
   }, []);
 
   if (!prompt) return null;
-  const planName = prompt.requiredPlan === 'premium' ? '프리미엄' : '스탠다드';
+  const planName = prompt.requiredPlan === 'premium' ? '비즈니스' : '크리에이터';
 
   return (
     <div className="fixed inset-0 z-[20000] flex items-center justify-center bg-transparent p-4" role="presentation" onMouseDown={() => setPrompt(null)}>

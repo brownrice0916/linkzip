@@ -12,7 +12,7 @@ const BusinessFooter: React.FC<BusinessFooterProps> = ({
   dark = false,
   showBusinessDetails = true,
 }) => {
-  const hasMailOrderNumber = BUSINESS_INFO.mailOrderNumber !== '신고 준비 중';
+  const hasMailOrderNumber = Boolean(BUSINESS_INFO.mailOrderNumber.trim());
   const linkClass = compact
     ? 'inline-flex min-h-11 min-w-11 items-center justify-center text-current opacity-75 transition hover:opacity-100 hover:underline'
     : dark

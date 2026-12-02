@@ -39,6 +39,7 @@ import { hasSalesProducts as profileHasSalesProducts } from "../domain/salesVisi
 import { isPremiumDesignFont } from "../domain/designFonts";
 import PanelUpgradePromptHost, { requestPanelUpgradePrompt } from "../components/PanelUpgradePrompt";
 import { confirmInPage } from "../utils/confirmInPage";
+import { PRODUCT_SALES_AVAILABLE } from "../config/featureFlags";
 
 const LinksEditor = lazy(() => import("../components/admin/LinksEditor"));
 const ProfileEditor = lazy(() => import("../components/admin/ProfileEditor"));
@@ -58,7 +59,7 @@ const resolveAdminTab = (urlTab?: string): TabType => {
   if (tab === 'header' || tab === 'profile') return 'profile';
   if (tab === 'design' || tab === 'appearance') return 'appearance';
   if (tab === 'analyze' || tab === 'analytics') return 'analytics';
-  if (tab === 'sales' || tab === 'orders' || tab === 'commerce') return 'sales';
+  if (tab === 'sales' || tab === 'orders' || tab === 'commerce') return PRODUCT_SALES_AVAILABLE ? 'sales' : 'links';
   if (tab === 'marketing' || tab === 'dm') return 'marketing';
   if (tab === 'growth' || tab === 'automation') return 'automation';
   if (tab === 'settings') return 'settings';
@@ -127,7 +128,7 @@ const Admin = () => {
   useEffect(() => {
     const nextTab = resolveAdminTab(urlTab);
     setActiveTab(nextTab);
-    if (nextTab === 'links' || nextTab === 'analytics' || nextTab === 'sales' || nextTab === 'automation' || nextTab === 'settings') {
+    if (nextTab === 'links' || nextTab === 'analytics' || nextTab === 'sales' || nextTab === 'marketing' || nextTab === 'automation' || nextTab === 'settings') {
       setIsMobileEditorOpen(true);
     }
     if (nextTab === 'appearance') {
@@ -145,10 +146,10 @@ const Admin = () => {
   const profileUrl = `${window.location.origin}/${username}`;
   const hasSalesProducts = profileHasSalesProducts(state.profile, state.customLinks);
   const hasManualEditActions = activeTab === "profile" || activeTab === "appearance";
-  const usesMobileStandalonePage = activeTab === "links" || activeTab === "analytics" || activeTab === "sales" || activeTab === "automation" || activeTab === "settings";
+  const usesMobileStandalonePage = activeTab === "links" || activeTab === "analytics" || activeTab === "sales" || activeTab === "marketing" || activeTab === "automation" || activeTab === "settings";
 
   useEffect(() => {
-    if (activeTab === 'sales' && !hasSalesProducts) navigate('/admin/content', { replace: true });
+    if (activeTab === 'sales' && (!PRODUCT_SALES_AVAILABLE || !hasSalesProducts)) navigate('/admin/content', { replace: true });
   }, [activeTab, hasSalesProducts, navigate]);
 
   // Prevent browser refresh/close if unsaved changes exist
@@ -244,8 +245,8 @@ const Admin = () => {
     setPendingTarget(null);
     requestPanelUpgradePrompt({
       featureLabel: '디자인 저장',
-      title: '이 디자인을 저장하려면 스탠다드 플랜이 필요해요',
-      description: `${lockedFeatures.join(', ')}은(는) 스탠다드 플랜부터 저장할 수 있습니다. 되돌리거나, 결정할 때까지 미리보기를 유지할 수 있어요.`,
+      title: '이 디자인을 저장하려면 크리에이터 플랜이 필요해요',
+      description: `${lockedFeatures.join(', ')}은(는) 크리에이터 플랜부터 저장할 수 있습니다. 되돌리거나, 결정할 때까지 미리보기를 유지할 수 있어요.`,
       onDiscard: () => useStore.getState().cancelChanges(),
     });
     return true;
@@ -269,11 +270,7 @@ const Admin = () => {
       currentState.syncActiveProfileWorkspace();
       const latestState = useStore.getState();
       if (latestState.user?.uid) {
-        await saveUserProfilesData(latestState.user.uid, latestState.profileWorkspaces, latestState.activeProfileId, {
-          teamMembers: latestState.teamMembers,
-          alimtalkSettings: latestState.alimtalkSettings,
-          pageViews: latestState.pageViews,
-        });
+        await saveUserProfilesData(latestState.user.uid, latestState.profileWorkspaces, latestState.activeProfileId);
         const usedProfileImages = new Set(latestState.profileWorkspaces.flatMap((workspace) => [workspace.profile.avatarUrl, workspace.profile.bannerUrl, workspace.profile.logoUrl, workspace.design.backgroundImageUrl, workspace.design.backgroundVideoUrl].filter(Boolean) as string[]));
         await Promise.all([
           deleteOwnedProfileImage(previousProfile?.avatarUrl, latestState.user.uid, usedProfileImages),
@@ -283,6 +280,9 @@ const Admin = () => {
           deleteOwnedProfileImage(currentState.savedSnapshot?.backgroundVideoUrl, latestState.user.uid, usedProfileImages),
         ]);
       }
+
+      if (useStore.getState().user?.uid !== latestState.user?.uid
+        || useStore.getState().activeProfileId !== latestState.activeProfileId) return true;
 
       // Backup save to localStorage
       try {
@@ -504,7 +504,7 @@ const Admin = () => {
             <span className="text-[10px] font-bold">{t("navAnalytics", state.language)}</span>
           </button>
 
-          {hasSalesProducts && <button
+          {PRODUCT_SALES_AVAILABLE && hasSalesProducts && <button
             onClick={() => requestNavigation("sales")}
             className={clsx(
               "flex flex-col items-center gap-1 p-2.5 rounded-2xl transition-all w-full cursor-pointer",
@@ -688,13 +688,13 @@ const Admin = () => {
             {saveError && <p role="alert" className="-mt-3 rounded-xl bg-red-50 px-4 py-3 text-xs font-bold text-red-600">{saveError}</p>}
 
             {/* Tab Editor Views */}
-            <Suspense key={activeTab} fallback={<EditorPendingScreen />}>
+            <Suspense key={`${state.user?.uid}:${state.activeProfileId}:${activeTab}`} fallback={<EditorPendingScreen />}>
               {activeTab === "links" && <LinksEditor />}
               {activeTab === "profile" && <ProfileEditor />}
               {activeTab === "appearance" && <AppearanceEditor />}
               {activeTab === "analytics" && <AnalyticsEditor />}
-              {activeTab === "sales" && <StoreSalesDashboard />}
-              {activeTab === "marketing" && <MarketingEditor />}
+              {PRODUCT_SALES_AVAILABLE && activeTab === "sales" && <StoreSalesDashboard />}
+              {activeTab === "marketing" && <MarketingEditor key={`${state.user?.uid}:${state.activeProfileId}`} />}
               {activeTab === "automation" && <GrowthEditor />}
               {activeTab === "settings" && <SettingsEditor />}
             </Suspense>
@@ -749,7 +749,17 @@ const Admin = () => {
             <BarChart3 className="w-5 h-5" />
             <span className="text-[10px]">{state.language === 'ko' ? '분석' : 'Insights'}</span>
           </button>
-          {hasSalesProducts && <button
+          <button
+            onClick={() => requestNavigation("marketing")}
+            className={clsx(
+              "flex flex-col items-center gap-1",
+              activeTab === "marketing" ? "text-[#ff5f35] font-bold" : "text-gray-400"
+            )}
+          >
+            <Megaphone className="w-5 h-5" />
+            <span className="text-[10px]">DM</span>
+          </button>
+          {PRODUCT_SALES_AVAILABLE && hasSalesProducts && <button
             onClick={() => requestNavigation("sales")}
             className={clsx(
               "flex flex-col items-center gap-1",
@@ -801,6 +811,7 @@ const Admin = () => {
           <div data-map-popup-container className="admin-preview-device relative flex max-w-[390px] flex-col overflow-hidden rounded-[3rem] border-[8px] border-[#D9DDE4] bg-white shadow-[0_22px_58px_rgba(15,23,42,0.18)]" style={{ height: 'clamp(560px, calc(100vh - 150px), 780px)' }}>
             <div className="h-full w-full overflow-y-auto scrollbar-none">
               <LinkTreePreview
+                key={`${state.user?.uid}:${state.activeProfileId}`}
                 stickerEditable={activeTab === 'appearance'}
                 beforeSalesOrder={async () => {
                   if (!useStore.getState().isDirty) return 'ready';
@@ -849,7 +860,8 @@ const Admin = () => {
             <button type="button" className="text-black"><Eye /><span>{state.language === 'ko' ? '프리뷰' : 'Preview'}</span></button>
             <button type="button" onClick={() => requestNavigation("appearance")}><Palette /><span>{state.language === 'ko' ? '디자인' : 'Design'}</span></button>
             <button type="button" onClick={() => requestNavigation("analytics")}><BarChart3 /><span>{state.language === 'ko' ? '분석' : 'Insights'}</span></button>
-            {hasSalesProducts && <button type="button" onClick={() => requestNavigation("sales")}><ShoppingBag /><span>{state.language === 'ko' ? '판매' : 'Sales'}</span></button>}
+            <button type="button" onClick={() => requestNavigation("marketing")}><Megaphone /><span>DM</span></button>
+            {PRODUCT_SALES_AVAILABLE && hasSalesProducts && <button type="button" onClick={() => requestNavigation("sales")}><ShoppingBag /><span>{state.language === 'ko' ? '판매' : 'Sales'}</span></button>}
             <button type="button" onClick={() => requestNavigation("automation")}><UserIcon /><span>{state.language === 'ko' ? '고객' : 'Audience'}</span></button>
           </>}
         </div>

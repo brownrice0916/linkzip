@@ -19,15 +19,20 @@ export interface InstagramAutomationRule {
   postCaption?: string;
   buttons?: Array<{label: string; url: string}>;
   commentReplies?: string[];
+  requireFollower?: boolean;
+  followerPromptMessage?: string;
+  followerCheckButtonLabel?: string;
+  followerRetryMessage?: string;
   isActive: boolean;
 }
 
 export interface InstagramInboundEvent {
-  kind: "message" | "comment";
+  kind: "message" | "comment" | "quick_reply";
   sourceId: string;
   senderId: string;
   recipientId: string;
   text: string;
+  payload?: string;
   commentId?: string;
   mediaId?: string;
 }
@@ -39,9 +44,57 @@ export interface EncryptedSecret {
   version: 1;
 }
 
+const followerGatePayloadPrefix = "linkzip:follower-check:v1:";
+
+interface DatedInstagramConnection {
+  status?: unknown;
+  updatedAt?: unknown;
+  connectedAt?: unknown;
+}
+
+const timestampMillis = (value: unknown): number => {
+  if (!value || typeof value !== "object") return Number.NEGATIVE_INFINITY;
+  const candidate = value as {
+    toMillis?: unknown;
+    seconds?: unknown;
+    _seconds?: unknown;
+  };
+  if (typeof candidate.toMillis === "function") {
+    const millis = candidate.toMillis();
+    return Number.isFinite(millis) ? millis : Number.NEGATIVE_INFINITY;
+  }
+  const seconds = typeof candidate.seconds === "number"
+    ? candidate.seconds
+    : typeof candidate._seconds === "number" ? candidate._seconds : Number.NaN;
+  return Number.isFinite(seconds) ? seconds * 1000 : Number.NEGATIVE_INFINITY;
+};
+
+/**
+ * Returns the newest active connection when one Instagram account was linked
+ * from more than one LinkZip login. Older deployments queried with limit(1),
+ * which made Firestore document-id ordering decide which user's rules ran.
+ */
+export function latestConnectedInstagramConnectionIndex(
+  connections: DatedInstagramConnection[],
+): number {
+  let selectedIndex = -1;
+  let selectedAt = Number.NEGATIVE_INFINITY;
+  connections.forEach((connection, index) => {
+    if (connection.status !== "connected") return;
+    const connectedAt = timestampMillis(connection.connectedAt);
+    const updatedAt = timestampMillis(connection.updatedAt);
+    const activityAt = Math.max(connectedAt, updatedAt);
+    if (selectedIndex === -1 || activityAt > selectedAt) {
+      selectedIndex = index;
+      selectedAt = activityAt;
+    }
+  });
+  return selectedIndex;
+}
+
 export function normalizeAutomationRules(input: unknown): InstagramAutomationRule[] {
   if (!Array.isArray(input)) throw new Error("Rules must be an array");
-  if (input.length > 50) throw new Error("A maximum of 50 rules is allowed");
+  if (input.length > 100) throw new Error("A maximum of 100 rules is allowed");
 
   const ids = new Set<string>();
   return input.map((value, index) => {
@@ -69,6 +122,9 @@ export function normalizeAutomationRules(input: unknown): InstagramAutomationRul
     const postCaption = optionalText(candidate.postCaption, 300);
     const commentReplies = optionalTextList(candidate.commentReplies, 10, 300);
     const buttons = optionalButtons(candidate.buttons);
+    const followerPromptMessage = optionalText(candidate.followerPromptMessage, 900);
+    const followerCheckButtonLabel = optionalText(candidate.followerCheckButtonLabel, 20);
+    const followerRetryMessage = optionalText(candidate.followerRetryMessage, 900);
 
     if (ids.has(id)) throw new Error("Rule IDs must be unique");
     ids.add(id);
@@ -87,17 +143,53 @@ export function normalizeAutomationRules(input: unknown): InstagramAutomationRul
       ...(postCaption ? {postCaption} : {}),
       ...(buttons.length ? {buttons} : {}),
       ...(commentReplies.length ? {commentReplies} : {}),
+      ...(candidate.requireFollower === true ? {
+        requireFollower: true,
+        ...(followerPromptMessage ? {followerPromptMessage} : {}),
+        ...(followerCheckButtonLabel ? {followerCheckButtonLabel} : {}),
+        ...(followerRetryMessage ? {followerRetryMessage} : {}),
+      } : {}),
       isActive: candidate.isActive !== false,
     };
   });
+}
+
+export function isConfirmedInstagramFollower(profile: unknown): boolean {
+  return Boolean(
+    profile
+    && typeof profile === "object"
+    && (profile as Record<string, unknown>).is_user_follow_business === true,
+  );
+}
+
+export function followerGateQuickReplyPayload(ruleId: string): string {
+  return `${followerGatePayloadPrefix}${Buffer.from(ruleId, "utf8").toString("base64url")}`;
+}
+
+export function followerGateRuleId(payload: unknown): string {
+  if (typeof payload !== "string" || !payload.startsWith(followerGatePayloadPrefix)) return "";
+  const encoded = payload.slice(followerGatePayloadPrefix.length);
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return "";
+  try {
+    const ruleId = Buffer.from(encoded, "base64url").toString("utf8");
+    if (!ruleId || ruleId.length > 100) return "";
+    return Buffer.from(ruleId, "utf8").toString("base64url") === encoded ? ruleId : "";
+  } catch {
+    return "";
+  }
 }
 
 export function matchingRule(
   rules: InstagramAutomationRule[],
   text: string,
   mediaId?: string,
-  sourceKind: InstagramInboundEvent["kind"] = mediaId ? "comment" : "message",
+  sourceKind: InstagramInboundEvent["kind"] = "comment",
 ): InstagramAutomationRule | undefined {
+  // LinkZip automation rules are created for comments. A private reply sent
+  // for a comment is delivered as an inbound message when the recipient is
+  // also a connected professional account; matching message events here lets
+  // two automated accounts reply to each other indefinitely.
+  if (sourceKind !== "comment") return undefined;
   const normalizedText = text.normalize("NFKC").toLocaleLowerCase("ko-KR");
   return rules.find((rule) => {
     if (!rule.isActive) return false;
@@ -118,6 +210,14 @@ export function buildReplyText(rule: InstagramAutomationRule): string {
     ? rule.buttons.map((button) => `${button.label}: ${button.url}`)
     : rule.targetLinkUrl ? [rule.targetLinkUrl] : [];
   return [rule.responseMessage, ...links].filter(Boolean).join("\n");
+}
+
+/** Normalize pasted and escaped newlines to the CRLF form Meta accepts. */
+export function buildInstagramTemplateText(value: string): string {
+  return value
+    .replace(/\r\n?/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\n/g, "\r\n");
 }
 
 /**
@@ -191,13 +291,21 @@ export function extractInstagramInboundEvents(
         const sender = objectValue(event.sender);
         const recipient = objectValue(event.recipient);
         const text = stringValue(message?.text);
+        const quickReplyPayload = stringValue(objectValue(message?.quick_reply)?.payload);
         const sourceId = stringValue(message?.mid);
         const senderId = stringValue(sender?.id);
         const recipientId = stringValue(recipient?.id) || entryId;
         if (message?.is_echo === true || !text || !sourceId || !senderId || !recipientId) {
           continue;
         }
-        result.push({kind: "message", sourceId, senderId, recipientId, text});
+        result.push({
+          kind: quickReplyPayload ? "quick_reply" : "message",
+          sourceId,
+          senderId,
+          recipientId,
+          text,
+          ...(quickReplyPayload ? {payload: quickReplyPayload} : {}),
+        });
       }
     }
 
@@ -216,11 +324,19 @@ export function extractInstagramInboundEvents(
         const sender = objectValue(value?.sender);
         const recipient = objectValue(value?.recipient);
         const text = stringValue(message?.text);
+        const quickReplyPayload = stringValue(objectValue(message?.quick_reply)?.payload);
         const sourceId = stringValue(message?.mid);
         const senderId = stringValue(sender?.id);
         const recipientId = stringValue(recipient?.id) || entryId;
         if (message?.is_echo !== true && text && sourceId && senderId && recipientId) {
-          result.push({kind: "message", sourceId, senderId, recipientId, text});
+          result.push({
+            kind: quickReplyPayload ? "quick_reply" : "message",
+            sourceId,
+            senderId,
+            recipientId,
+            text,
+            ...(quickReplyPayload ? {payload: quickReplyPayload} : {}),
+          });
         }
         continue;
       }
@@ -231,7 +347,11 @@ export function extractInstagramInboundEvents(
       const commentId = stringValue(value?.id);
       const senderId = stringValue(from?.id);
       const mediaId = stringValue(objectValue(value?.media)?.id);
-      if (!text || !commentId || !senderId || !entryId) continue;
+      // A public reply posted by the business account is delivered back as a
+      // fresh comments webhook. Treating it as a customer comment creates a
+      // feedback loop: reply -> webhook -> DM + reply -> webhook. Drop it at
+      // extraction time so wildcard rules can never react to their own reply.
+      if (!text || !commentId || !senderId || !entryId || senderId === entryId) continue;
       result.push({
         kind: "comment",
         sourceId: commentId,

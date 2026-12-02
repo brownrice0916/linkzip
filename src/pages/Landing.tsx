@@ -17,7 +17,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   BarChart3,
-  KeyRound,
+  Check,
   Layers3,
   LayoutDashboard,
   Link2,
@@ -26,9 +26,7 @@ import {
   MessageCircle,
   MousePointer2,
   Palette,
-  ShoppingBag,
   Sparkles,
-  Store,
   Users,
   X,
 } from "lucide-react";
@@ -36,37 +34,41 @@ import { FaGoogle } from "react-icons/fa";
 import { SiKakao, SiNaver } from "react-icons/si";
 import { getUserByUid } from "../services/userService";
 import BusinessFooter from "../components/BusinessFooter";
-import PrivateBetaBadge from "../components/PrivateBetaBadge";
 import LinkZipLogo from "../components/brand/LinkZipLogo";
 import {
-  BETA_ACCESS_ERROR_EVENT,
   BETA_INVITE_SESSION_KEY,
   betaErrorMessage,
   completeEmailSignup,
-  redeemBetaInvite,
   requestEmailSignupCode,
-  validateBetaInvite,
 } from "../services/betaAccessService";
 import { isOnboardingComplete } from "../domain/onboardingSurvey";
 import { startKakaoLogin } from "../services/kakaoAuthService";
 import { startNaverLogin } from "../services/naverAuthService";
 import {
   LOGIN_INTENT_SESSION_KEY,
+  SIGNUP_INTENT_SESSION_KEY,
   clearParkedAuthError,
   parkAuthError,
   takeParkedAuthError,
 } from "../constants/authFlow";
 import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
 import { createE2EAccount, isE2ERuntime, loginE2EAccount } from "../lib/e2eRuntime";
+import { MEMBERSHIP_PLANS, membershipCheckoutAmount } from "../domain/membershipPlans";
 
 type SignupProvider = 'google' | 'kakao' | 'naver';
 type LoginFeedback = { kind: 'account-not-found' | 'error'; title: string; description: string } | null;
 type AuthPageMode = 'login' | 'signup';
 
+const SIGNUP_PROVIDER_LABELS: Record<SignupProvider, string> = {
+  naver: '네이버',
+  kakao: '카카오',
+  google: 'Google',
+};
+
 const ACCOUNT_NOT_FOUND_FEEDBACK = {
   kind: 'account-not-found',
   title: '가입된 계정이 없어요',
-  description: '처음 오셨다면 회원가입을 진행해주세요. 초대코드가 있으면 바로 시작할 수 있어요.',
+  description: '처음 오셨다면 회원가입을 진행해주세요. 누구나 바로 시작할 수 있어요.',
 } as const;
 
 const LOGIN_ERROR_FEEDBACK = {
@@ -107,29 +109,22 @@ const emailAuthMessage = (error: any) => {
   }
 };
 
-const formatInviteCode = (value: string) => {
-  const characters = value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
-  if (!characters) return '';
-  return `${characters.slice(0, 2)}${characters.length > 2 ? `-${characters.slice(2, 7)}` : ''}${characters.length > 7 ? `-${characters.slice(7)}` : ''}`;
-};
-
 const Landing = ({ authMode }: LandingProps) => {
   const navigate = useNavigate();
   const user = useStore((state) => state.user);
-  const [isInviteOpen, setIsInviteOpen] = useState(false);
-  const [inviteCode, setInviteCode] = useState('');
   const [inviteError, setInviteError] = useState('');
-  const [signupStep, setSignupStep] = useState<1 | 2 | 3>(1);
-  const [inviteCheckBusy, setInviteCheckBusy] = useState(false);
+  const [signupStep, setSignupStep] = useState<2 | 3>(2);
   const [joiningProvider, setJoiningProvider] = useState<SignupProvider | null>(null);
-  const [showEmailSignup, setShowEmailSignup] = useState(false);
   const [signupEmail, setSignupEmail] = useState('');
   const [signupPassword, setSignupPassword] = useState('');
   const [signupVerificationCode, setSignupVerificationCode] = useState('');
   const [signupConsent, setSignupConsent] = useState(false);
+  const [pendingSnsProvider, setPendingSnsProvider] = useState<SignupProvider | null>(null);
+  const [snsTermsConsent, setSnsTermsConsent] = useState(false);
+  const [snsPrivacyConsent, setSnsPrivacyConsent] = useState(false);
   const [emailAuthBusy, setEmailAuthBusy] = useState(false);
   const [emailSignupMessage, setEmailSignupMessage] = useState('');
-  const isJoining = joiningProvider !== null || emailAuthBusy || inviteCheckBusy;
+  const isJoining = joiningProvider !== null || emailAuthBusy;
   const [isLoginOpen, setIsLoginOpen] = useState(false);
   const [loginProvider, setLoginProvider] = useState<SignupProvider | null>(null);
   const [showEmailLogin, setShowEmailLogin] = useState(true);
@@ -138,8 +133,8 @@ const Landing = ({ authMode }: LandingProps) => {
   const [emailLoginMessage, setEmailLoginMessage] = useState('');
   const [loginFeedback, setLoginFeedback] = useState<LoginFeedback>(null);
   const authLaunchRef = useRef(false);
-  const inviteDialogRef = useRef<HTMLElement>(null);
   const loginDialogRef = useRef<HTMLElement>(null);
+  const snsConsentDialogRef = useRef<HTMLElement>(null);
   const [signedInDestination, setSignedInDestination] = useState('/admin');
   const [isGoogleRedirectPending, setIsGoogleRedirectPending] = useState(
     () => sessionStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY) === '1',
@@ -148,6 +143,7 @@ const Landing = ({ authMode }: LandingProps) => {
 
   useEffect(() => {
     if (authMode !== 'login') return;
+    sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
     setLoginEmail('');
     setLoginPassword('');
     setEmailLoginMessage('');
@@ -156,7 +152,7 @@ const Landing = ({ authMode }: LandingProps) => {
 
   useEffect(() => {
     if (authMode !== 'signup') return;
-    setSignupStep(1);
+    setSignupStep(2);
     setInviteError('');
     setEmailSignupMessage('');
     setSignupVerificationCode('');
@@ -174,7 +170,6 @@ const Landing = ({ authMode }: LandingProps) => {
         if (cancelled) return;
         console.error('Google redirect login failed', error);
         setInviteError(betaErrorMessage(error));
-        if (sessionStorage.getItem(BETA_INVITE_SESSION_KEY)) setIsInviteOpen(true);
       })
       .finally(() => {
         if (!cancelled) setIsGoogleRedirectPending(false);
@@ -194,8 +189,17 @@ const Landing = ({ authMode }: LandingProps) => {
       if (cancelled) return;
       // OAuth 인증만 성공하고 LinkZip 가입 문서가 없는 계정은
       // 온보딩으로 보내지 않고 로그인 화면에서 가입을 안내한다.
-      if (!resolved) return;
+      if (!resolved) {
+        if (sessionStorage.getItem(SIGNUP_INTENT_SESSION_KEY) === '1') {
+          setShouldCompleteGoogleNavigation(false);
+          navigate('/onboarding', { replace: true });
+        }
+        return;
+      }
       const destination = isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding';
+      if (destination === '/admin') {
+        sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
+      }
       setSignedInDestination(destination);
       // A signed-in account belongs in its workspace, not on the landing page —
       // this also covers auth returns that land here without an authMode route.
@@ -214,7 +218,6 @@ const Landing = ({ authMode }: LandingProps) => {
     // resolved. On slower mobile connections an invite error event from the
     // previous auth attempt could otherwise leave the signup modal visible
     // even though Firebase has already restored the signed-in account.
-    setIsInviteOpen(false);
     setIsLoginOpen(false);
     setInviteError('');
     setJoiningProvider(null);
@@ -223,40 +226,6 @@ const Landing = ({ authMode }: LandingProps) => {
   }, [user?.uid]);
 
   useEffect(() => {
-    const showAccessError = (detail: string) => {
-      const isLoginAttempt = sessionStorage.getItem(LOGIN_INTENT_SESSION_KEY) === '1';
-      sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
-      if (isLoginAttempt) {
-        void firebaseSignOut(auth).catch(() => undefined);
-        setLoginFeedback({
-          kind: 'account-not-found',
-          title: '가입된 계정이 없어요',
-          description: '처음 오셨다면 회원가입을 진행해주세요. 초대코드가 있으면 바로 시작할 수 있어요.',
-        });
-        setEmailLoginMessage('');
-        setIsInviteOpen(false);
-        setIsLoginOpen(true);
-        setJoiningProvider(null);
-        setLoginProvider(null);
-        authLaunchRef.current = false;
-        return;
-      }
-      // Ignore a stale beta-access event once authentication has succeeded.
-      // A real access denial signs the Firebase user out before dispatching
-      // this event, so logged-out/new users still receive the invite prompt.
-      if (auth.currentUser?.uid || useStore.getState().user?.uid) return;
-      setInviteError(detail || '초대코드를 확인해주세요.');
-      setIsInviteOpen(true);
-      setIsLoginOpen(false);
-      setJoiningProvider(null);
-    };
-
-    const handleError = (event: Event) => {
-      clearParkedAuthError();
-      showAccessError((event as CustomEvent<string>).detail || '');
-    };
-    window.addEventListener(BETA_ACCESS_ERROR_EVENT, handleError);
-
     // Anything parked while this page was unmounted is replayed here. The
     // parked verdict carries its own kind, so it no longer depends on the
     // login-intent flag still being present.
@@ -265,14 +234,12 @@ const Landing = ({ authMode }: LandingProps) => {
       sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
       setLoginFeedback({ ...(parked.kind === 'account-not-found' ? ACCOUNT_NOT_FOUND_FEEDBACK : LOGIN_ERROR_FEEDBACK) });
       setEmailLoginMessage('');
-      setIsInviteOpen(false);
       setIsLoginOpen(true);
       setJoiningProvider(null);
       setLoginProvider(null);
       authLaunchRef.current = false;
     }
 
-    return () => window.removeEventListener(BETA_ACCESS_ERROR_EVENT, handleError);
   }, []);
 
   // The page survived long enough to render the message itself, so drop the
@@ -298,14 +265,10 @@ const Landing = ({ authMode }: LandingProps) => {
     setLoginProvider('google');
     setLoginFeedback(null);
     sessionStorage.setItem(LOGIN_INTENT_SESSION_KEY, '1');
+    sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
     try {
       sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
-      const signedInUser = await signInWithGoogle();
-      if (!signedInUser) return;
-      const resolved = await getUserByUid(signedInUser.uid);
-      if (!resolved) throw Object.assign(new Error('Account record not found'), { code: 'account-not-found' });
-      sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
-      navigate(isOnboardingComplete(resolved?.data) ? "/admin" : "/onboarding");
+      await signInWithGoogle();
     } catch (error: any) {
       // Ignore normal user cancellations (closing popup or double clicking)
       if (
@@ -314,8 +277,6 @@ const Landing = ({ authMode }: LandingProps) => {
       ) {
         console.log("Google Sign-In popup was closed or cancelled by user.");
         sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
-        authLaunchRef.current = false;
-        setLoginProvider(null);
         return;
       }
 
@@ -334,6 +295,7 @@ const Landing = ({ authMode }: LandingProps) => {
         setLoginFeedback({ ...LOGIN_ERROR_FEEDBACK });
       }
       setIsLoginOpen(true);
+    } finally {
       authLaunchRef.current = false;
       setLoginProvider(null);
     }
@@ -345,6 +307,7 @@ const Landing = ({ authMode }: LandingProps) => {
     setLoginProvider('kakao');
     setLoginFeedback(null);
     sessionStorage.setItem(LOGIN_INTENT_SESSION_KEY, '1');
+    sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
     sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
     startKakaoLogin();
   };
@@ -355,42 +318,17 @@ const Landing = ({ authMode }: LandingProps) => {
     setLoginProvider('naver');
     setLoginFeedback(null);
     sessionStorage.setItem(LOGIN_INTENT_SESSION_KEY, '1');
+    sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
     sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
     startNaverLogin();
   };
 
-  const handleInviteCodeCheck = async () => {
-    const code = inviteCode.trim();
-    if (!code) {
-      setInviteError('초대코드를 입력해주세요.');
-      return;
-    }
-    setInviteError('');
-    setInviteCheckBusy(true);
-    try {
-      if (!isE2ERuntime) await validateBetaInvite(code);
-      setInviteCode(code.toUpperCase());
-      setSignupStep(2);
-    } catch (error) {
-      setInviteError(betaErrorMessage(error));
-    } finally {
-      setInviteCheckBusy(false);
-    }
-  };
-
-  const handleInviteSignup = async (provider: SignupProvider = 'google') => {
-    const code = inviteCode.trim();
-    if (!code) {
-      setInviteError('초대코드를 입력해주세요.');
-      return;
-    }
-    if (!signupConsent) {
-      setInviteError('이용약관과 개인정보처리방침에 동의해주세요.');
-      return;
-    }
+  const handlePublicSignup = async (provider: SignupProvider) => {
     setInviteError('');
     setJoiningProvider(provider);
-    sessionStorage.setItem(BETA_INVITE_SESSION_KEY, code);
+    sessionStorage.setItem(SIGNUP_INTENT_SESSION_KEY, '1');
+    sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
+    sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
     if (provider === 'kakao') {
       startKakaoLogin();
       return;
@@ -402,20 +340,40 @@ const Landing = ({ authMode }: LandingProps) => {
     try {
       const signedInUser = await signInWithGoogle();
       if (!signedInUser) return;
-      await redeemBetaInvite(code);
-      sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
-      setIsInviteOpen(false);
       const resolved = await getUserByUid(signedInUser.uid);
-      navigate(isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding');
+      const destination = isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding';
+      if (destination === '/admin') sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
+      navigate(destination);
     } catch (error: any) {
-      sessionStorage.removeItem(BETA_INVITE_SESSION_KEY);
       if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
+        sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
         setJoiningProvider(null);
         return;
       }
+      sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
       setInviteError(betaErrorMessage(error));
       setJoiningProvider(null);
     }
+  };
+
+  const openSnsSignupConsent = (provider: SignupProvider) => {
+    setPendingSnsProvider(provider);
+    setSnsTermsConsent(false);
+    setSnsPrivacyConsent(false);
+    setInviteError('');
+  };
+
+  const closeSnsSignupConsent = useCallback(() => {
+    setPendingSnsProvider(null);
+    setSnsTermsConsent(false);
+    setSnsPrivacyConsent(false);
+  }, []);
+
+  const confirmSnsSignup = () => {
+    if (!pendingSnsProvider || !snsTermsConsent || !snsPrivacyConsent) return;
+    const provider = pendingSnsProvider;
+    setPendingSnsProvider(null);
+    void handlePublicSignup(provider);
   };
 
   const passwordResetSettings = () => ({
@@ -425,18 +383,16 @@ const Landing = ({ authMode }: LandingProps) => {
   });
 
   const handleEmailSignup = async () => {
-    const code = inviteCode.trim();
     const email = signupEmail.trim();
-    if (!code) return setInviteError('초대코드를 입력해주세요.');
     if (!email) return setInviteError('이메일 주소를 입력해주세요.');
     if (signupPassword.length < 8) return setInviteError('비밀번호는 8자 이상으로 만들어주세요.');
-    if (!signupConsent) return setInviteError('이용약관과 개인정보처리방침에 동의해주세요.');
+    if (!signupConsent) return setInviteError('이용약관과 개인정보 수집·이용에 동의해주세요.');
 
     setInviteError('');
     setEmailSignupMessage('');
     setEmailAuthBusy(true);
     try {
-      if (!isE2ERuntime) await requestEmailSignupCode({ email, inviteCode: code });
+      if (!isE2ERuntime) await requestEmailSignupCode({ email });
       setSignupVerificationCode('');
       setEmailSignupMessage('6자리 인증코드를 보냈어요. 10분 안에 입력해주세요.');
       setSignupStep(3);
@@ -463,23 +419,29 @@ const Landing = ({ authMode }: LandingProps) => {
         // event, otherwise App can race with this handler and discard the
         // authenticated user before the /admin navigation.
         sessionStorage.removeItem(EMAIL_SIGNUP_PENDING_KEY);
+        sessionStorage.setItem(SIGNUP_INTENT_SESSION_KEY, '1');
         const user = createE2EAccount(email, signupPassword);
         const resolved = await getUserByUid(user.uid);
-        navigate(isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding');
+        const destination = isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding';
+        if (destination === '/admin') sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
+        navigate(destination);
         return;
       }
       await completeEmailSignup({
         email,
         password: signupPassword,
-        inviteCode: inviteCode.trim(),
         verificationCode,
       });
+      sessionStorage.setItem(SIGNUP_INTENT_SESSION_KEY, '1');
       const credential = await signInWithEmailAndPassword(auth, email, signupPassword);
       sessionStorage.removeItem(EMAIL_SIGNUP_PENDING_KEY);
       const resolved = await getUserByUid(credential.user.uid);
-      navigate(isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding');
+      const destination = isOnboardingComplete(resolved?.data) ? '/admin' : '/onboarding';
+      if (destination === '/admin') sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
+      navigate(destination);
     } catch (error) {
       console.error('Email signup verification failed', error);
+      sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
       setInviteError(betaErrorMessage(error));
     } finally {
       sessionStorage.removeItem(EMAIL_SIGNUP_PENDING_KEY);
@@ -491,6 +453,7 @@ const Landing = ({ authMode }: LandingProps) => {
     const email = loginEmail.trim();
     if (!email || !loginPassword) return setEmailLoginMessage('이메일과 비밀번호를 입력해주세요.');
     setEmailLoginMessage('');
+    sessionStorage.removeItem(SIGNUP_INTENT_SESSION_KEY);
     setLoginFeedback(null);
     setEmailAuthBusy(true);
     sessionStorage.setItem(EMAIL_SIGNUP_PENDING_KEY, '1');
@@ -517,7 +480,7 @@ const Landing = ({ authMode }: LandingProps) => {
       const resolved = await getUserByUid(verifiedCredential.user.uid);
       if (!resolved) {
         await firebaseSignOut(auth).catch(() => undefined);
-        setLoginFeedback({ kind: 'account-not-found', title: '가입된 계정이 없어요', description: '처음 오셨다면 회원가입을 진행해주세요. 초대코드가 있으면 바로 시작할 수 있어요.' });
+        setLoginFeedback({ kind: 'account-not-found', title: '가입된 계정이 없어요', description: '처음 오셨다면 회원가입을 진행해주세요. 누구나 바로 시작할 수 있어요.' });
         return;
       }
       setIsLoginOpen(false);
@@ -532,7 +495,7 @@ const Landing = ({ authMode }: LandingProps) => {
         });
       } else if (isMissingAccountError(error)) {
         await firebaseSignOut(auth).catch(() => undefined);
-        setLoginFeedback({ kind: 'account-not-found', title: '가입된 계정이 없어요', description: '처음 오셨다면 회원가입을 진행해주세요. 초대코드가 있으면 바로 시작할 수 있어요.' });
+        setLoginFeedback({ kind: 'account-not-found', title: '가입된 계정이 없어요', description: '처음 오셨다면 회원가입을 진행해주세요. 누구나 바로 시작할 수 있어요.' });
       } else setEmailLoginMessage(emailAuthMessage(error));
     } finally {
       sessionStorage.removeItem(EMAIL_SIGNUP_PENDING_KEY);
@@ -571,12 +534,8 @@ const Landing = ({ authMode }: LandingProps) => {
     authLaunchRef.current = false;
   }, []);
 
-  const closeInvite = useCallback(() => {
-    if (!isJoining) setIsInviteOpen(false);
-  }, [isJoining]);
-
-  useModalFocusTrap(isInviteOpen && !user?.uid, inviteDialogRef, closeInvite);
   useModalFocusTrap(isLoginOpen && !user?.uid, loginDialogRef, closeLogin);
+  useModalFocusTrap(pendingSnsProvider !== null, snsConsentDialogRef, closeSnsSignupConsent);
 
   const openSignupFromLogin = () => {
     sessionStorage.removeItem(LOGIN_INTENT_SESSION_KEY);
@@ -593,7 +552,7 @@ const Landing = ({ authMode }: LandingProps) => {
           <button type="button" onClick={() => navigate('/')} className="flex cursor-pointer items-center gap-3 rounded-xl" aria-label="LinkZip 홈으로 이동">
             <LinkZipLogo markClassName="h-11 w-11 rotate-[-3deg]" />
           </button>
-          <PrivateBetaBadge compact />
+          <span className="rounded-full border-2 border-[#171714] bg-white px-4 py-2 text-xs font-black">누구나 무료로 시작</span>
         </header>
 
         <main className="mx-auto grid w-full max-w-[1180px] items-center gap-10 px-5 pb-12 pt-4 sm:px-8 lg:min-h-[calc(100svh-92px)] lg:grid-cols-[minmax(0,1fr)_460px] lg:px-10 lg:pb-20 lg:pt-0">
@@ -608,7 +567,7 @@ const Landing = ({ authMode }: LandingProps) => {
             <p className="mt-6 max-w-md text-base font-semibold leading-7 text-[#6d6960]">
               {isLoginPage
                 ? '이메일 또는 사용하던 SNS 계정으로 로그인하면 내 링크집을 이어서 관리할 수 있어요.'
-                : '초대코드를 확인하고 이메일로 계정을 만들면 나만의 링크 페이지를 바로 시작할 수 있어요.'}
+                : '이메일 또는 SNS 계정으로 가입하면 나만의 링크 페이지를 바로 시작할 수 있어요.'}
             </p>
           </section>
 
@@ -618,20 +577,16 @@ const Landing = ({ authMode }: LandingProps) => {
             <p className="mt-2 text-sm font-semibold leading-6 text-[#6d6960]">
               {isLoginPage
                 ? '이메일 또는 SNS 계정으로 로그인해주세요.'
-                : signupStep === 1
-                  ? '먼저 비공개 베타 초대코드를 확인해주세요.'
-                  : signupStep === 2
-                    ? '이메일과 비밀번호로 계정을 만들어주세요.'
-                    : '메일로 받은 6자리 인증코드를 입력해주세요.'}
+                : signupStep === 2
+                  ? '이메일 또는 SNS 계정으로 가입해주세요.'
+                  : '메일로 받은 6자리 인증코드를 입력해주세요.'}
             </p>
 
             {!isLoginPage && (
-              <div className="mt-5 flex items-center gap-2" aria-label={`회원가입 ${signupStep}단계`}>
-                <span className={`flex h-7 w-7 items-center justify-center rounded-full border-2 border-[#171714] text-xs font-black ${signupStep >= 1 ? 'bg-[#d9ff67]' : 'bg-white'}`}>1</span>
+              <div className="mt-5 flex items-center gap-2" aria-label={`회원가입 ${signupStep === 2 ? 1 : 2}단계`}>
+                <span className="flex h-7 w-7 items-center justify-center rounded-full border-2 border-[#171714] bg-[#d9ff67] text-xs font-black">1</span>
                 <span className="h-0.5 flex-1 bg-[#171714]" />
-                <span className={`flex h-7 w-7 items-center justify-center rounded-full border-2 border-[#171714] text-xs font-black ${signupStep >= 2 ? 'bg-[#ffb7a2]' : 'bg-white'}`}>2</span>
-                <span className="h-0.5 flex-1 bg-[#171714]" />
-                <span className={`flex h-7 w-7 items-center justify-center rounded-full border-2 border-[#171714] text-xs font-black ${signupStep === 3 ? 'bg-[#c9e8ff]' : 'bg-white'}`}>3</span>
+                <span className={`flex h-7 w-7 items-center justify-center rounded-full border-2 border-[#171714] text-xs font-black ${signupStep === 3 ? 'bg-[#c9e8ff]' : 'bg-white'}`}>2</span>
               </div>
             )}
 
@@ -656,23 +611,8 @@ const Landing = ({ authMode }: LandingProps) => {
                 </div>
               </>
             ) : (
-              signupStep === 1 ? (
-                <div className="mt-6">
-                  <label className="block text-xs font-black text-gray-700">초대코드
-                    <span className="mt-2 flex w-full items-center rounded-2xl border-2 border-[#171714] bg-white px-4 transition focus-within:shadow-[3px_3px_0_#ff5f35]">
-                      <input value={inviteCode} onChange={(event) => { setInviteCode(formatInviteCode(event.target.value)); setInviteError(''); }} onKeyDown={(event) => { if (event.key === 'Enter') void handleInviteCodeCheck(); }} autoComplete="off" autoFocus maxLength={14} placeholder="XX-XXXXX-XXXXX" aria-label="초대코드" className="min-w-0 flex-1 bg-transparent py-3.5 text-base font-black uppercase tracking-wider outline-none" />
-                    </span>
-                  </label>
-                  {inviteError && <p role="alert" aria-live="assertive" className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
-                  <button type="button" onClick={() => void handleInviteCodeCheck()} disabled={inviteCheckBusy} className="mt-4 flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{inviteCheckBusy && <Loader2 className="h-4 w-4 animate-spin" />} 초대코드 확인</button>
-                  <p className="mt-3 text-center text-xs font-semibold leading-5 text-gray-500">코드 확인 후 계정을 만들 수 있어요.</p>
-                </div>
-              ) : signupStep === 2 ? (
+              signupStep === 2 ? (
                 <>
-                  <div className="mt-5 flex items-center justify-between gap-3 rounded-2xl border-2 border-[#171714] bg-[#f0ffd0] px-4 py-3">
-                    <div><p className="text-[10px] font-black text-gray-500">확인된 초대코드</p><p className="mt-0.5 text-sm font-black tracking-wide">{inviteCode}</p></div>
-                    <button type="button" onClick={() => { setSignupStep(1); setInviteError(''); }} disabled={isJoining} className="cursor-pointer text-xs font-black underline underline-offset-2">변경</button>
-                  </div>
                   {inviteError && <p role="alert" aria-live="assertive" className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
                   {emailSignupMessage && <p role="status" aria-live="polite" className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold leading-relaxed text-emerald-700">{emailSignupMessage}</p>}
                   <div className="mt-4 grid gap-3">
@@ -682,7 +622,7 @@ const Landing = ({ authMode }: LandingProps) => {
                     <input id="linkzip-signup-password" type="password" value={signupPassword} onChange={(event) => setSignupPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailSignup(); }} autoComplete="new-password" placeholder="8자 이상 입력" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
                     <label className="flex cursor-pointer items-start gap-2 text-xs font-bold leading-5 text-gray-600">
                       <input type="checkbox" checked={signupConsent} onChange={(event) => { setSignupConsent(event.target.checked); if (event.target.checked) setInviteError(''); }} className="mt-0.5 h-4 w-4 shrink-0 accent-[#171714]" />
-                      <span><a href="/terms" target="_blank" rel="noreferrer" className="font-black underline underline-offset-2">이용약관</a>과 <a href="/privacy" target="_blank" rel="noreferrer" className="font-black underline underline-offset-2">개인정보처리방침</a>에 동의합니다. (필수)</span>
+                      <span><a href="/terms" target="_blank" rel="noreferrer" className="font-black underline underline-offset-2">이용약관</a>과 <a href="/privacy" target="_blank" rel="noreferrer" className="font-black underline underline-offset-2">개인정보 수집·이용</a>에 동의합니다. (필수)</span>
                     </label>
                     <button type="button" onClick={() => void handleEmailSignup()} disabled={isJoining || emailAuthBusy} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{emailAuthBusy && <Loader2 className="h-4 w-4 animate-spin" />} 가입하기</button>
                   </div>
@@ -692,9 +632,9 @@ const Landing = ({ authMode }: LandingProps) => {
                     <span className="h-px flex-1 bg-gray-200" />
                   </div>
                   <div className="flex justify-center gap-5">
-                    <button type="button" onClick={() => void handleInviteSignup('naver')} disabled={isJoining || emailAuthBusy} aria-label="네이버로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171714] bg-[#03c75a] text-white transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{joiningProvider === 'naver' ? <Loader2 className="h-5 w-5 animate-spin" /> : <SiNaver className="h-5 w-5" />}</button>
-                    <button type="button" onClick={() => void handleInviteSignup('kakao')} disabled={isJoining || emailAuthBusy} aria-label="카카오로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171714] bg-[#fee500] text-[#171714] transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{joiningProvider === 'kakao' ? <Loader2 className="h-5 w-5 animate-spin" /> : <span className="text-2xl font-black leading-none">K</span>}</button>
-                    <button type="button" onClick={() => void handleInviteSignup('google')} disabled={isJoining || emailAuthBusy} aria-label="Google로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171714] bg-white text-[#171714] transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{joiningProvider === 'google' ? <Loader2 className="h-5 w-5 animate-spin" /> : <FaGoogle className="h-5 w-5" />}</button>
+                    <button type="button" onClick={() => openSnsSignupConsent('naver')} disabled={isJoining || emailAuthBusy} aria-label="네이버로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171714] bg-[#03c75a] text-white transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{joiningProvider === 'naver' ? <Loader2 className="h-5 w-5 animate-spin" /> : <SiNaver className="h-5 w-5" />}</button>
+                    <button type="button" onClick={() => openSnsSignupConsent('kakao')} disabled={isJoining || emailAuthBusy} aria-label="카카오로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171714] bg-[#fee500] text-[#171714] transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{joiningProvider === 'kakao' ? <Loader2 className="h-5 w-5 animate-spin" /> : <span className="text-2xl font-black leading-none">K</span>}</button>
+                    <button type="button" onClick={() => openSnsSignupConsent('google')} disabled={isJoining || emailAuthBusy} aria-label="Google로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171714] bg-white text-[#171714] transition hover:-translate-y-0.5 disabled:cursor-wait disabled:opacity-60">{joiningProvider === 'google' ? <Loader2 className="h-5 w-5 animate-spin" /> : <FaGoogle className="h-5 w-5" />}</button>
                   </div>
                 </>
               ) : (
@@ -735,6 +675,34 @@ const Landing = ({ authMode }: LandingProps) => {
             </div>}
           </section>
         </main>
+
+        {pendingSnsProvider && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#171714]/65 p-4 backdrop-blur-sm" onClick={closeSnsSignupConsent}>
+            <section ref={snsConsentDialogRef} role="dialog" aria-modal="true" aria-labelledby="sns-consent-title" tabIndex={-1} className="relative w-full max-w-sm rounded-[28px] border-2 border-[#171714] bg-[#fffdf8] p-7 text-left shadow-[8px_8px_0_#171714]" onClick={(event) => event.stopPropagation()}>
+              <button type="button" onClick={closeSnsSignupConsent} className="absolute right-4 top-4 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-black/5 hover:text-black" aria-label="SNS 가입 약관 동의 닫기"><X className="h-4 w-4" /></button>
+              <span className={`flex h-14 w-14 items-center justify-center rounded-full border-2 border-[#171714] ${pendingSnsProvider === 'naver' ? 'bg-[#03c75a] text-white' : pendingSnsProvider === 'kakao' ? 'bg-[#fee500] text-[#171714]' : 'bg-white text-[#171714]'}`}>
+                {pendingSnsProvider === 'naver' ? <SiNaver className="h-5 w-5" /> : pendingSnsProvider === 'kakao' ? <span className="text-2xl font-black">K</span> : <FaGoogle className="h-5 w-5" />}
+              </span>
+              <h2 id="sns-consent-title" className="mt-5 text-xl font-black">{SIGNUP_PROVIDER_LABELS[pendingSnsProvider]}로 가입하기</h2>
+              <p className="mt-2 text-sm font-semibold leading-6 text-gray-500">LinkZip 가입에 필요한 필수 항목을 확인하고 동의해주세요.</p>
+
+              <div className="mt-6 grid gap-3">
+                <label className="flex cursor-pointer items-start gap-3 rounded-2xl border-2 border-[#171714] bg-white p-4 text-sm font-bold leading-5">
+                  <input type="checkbox" checked={snsTermsConsent} onChange={(event) => setSnsTermsConsent(event.target.checked)} className="mt-0.5 h-5 w-5 shrink-0 accent-[#171714]" />
+                  <span><span className="mr-1 text-[#ff5f35]">[필수]</span><a href="/terms" target="_blank" rel="noreferrer" className="underline underline-offset-2">이용약관</a> 동의</span>
+                </label>
+                <label className="flex cursor-pointer items-start gap-3 rounded-2xl border-2 border-[#171714] bg-white p-4 text-sm font-bold leading-5">
+                  <input type="checkbox" checked={snsPrivacyConsent} onChange={(event) => setSnsPrivacyConsent(event.target.checked)} className="mt-0.5 h-5 w-5 shrink-0 accent-[#171714]" />
+                  <span><span className="mr-1 text-[#ff5f35]">[필수]</span><a href="/privacy" target="_blank" rel="noreferrer" className="underline underline-offset-2">개인정보 수집·이용</a> 동의</span>
+                </label>
+              </div>
+
+              <button type="button" onClick={confirmSnsSignup} disabled={!snsTermsConsent || !snsPrivacyConsent} className="mt-5 flex w-full cursor-pointer items-center justify-center rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-35">
+                동의하고 {SIGNUP_PROVIDER_LABELS[pendingSnsProvider]}로 계속하기
+              </button>
+            </section>
+          </div>
+        )}
       </div>
     );
   }
@@ -751,13 +719,13 @@ const Landing = ({ authMode }: LandingProps) => {
           >
             <LinkZipLogo markClassName="h-11 w-11 rotate-[-3deg]" textClassName="landing-header-logo-text" />
           </button>
-          <PrivateBetaBadge compact />
         </div>
 
         <div className="hidden items-center gap-7 text-sm font-black text-[#6d6960] md:flex">
           <a href="#how-it-works" className="cursor-pointer transition hover:text-[#171714]">만드는 방법</a>
           <a href="#features" className="cursor-pointer transition hover:text-[#171714]">기능</a>
           <a href="#use-cases" className="cursor-pointer transition hover:text-[#171714]">활용</a>
+          <a href="#pricing" className="cursor-pointer transition hover:text-[#171714]">요금</a>
           <a href="#faq" className="cursor-pointer transition hover:text-[#171714]">FAQ</a>
         </div>
         
@@ -788,19 +756,18 @@ const Landing = ({ authMode }: LandingProps) => {
           <div className="max-w-3xl">
             <div className="mb-7 inline-flex rotate-[-1deg] items-center gap-2 rounded-full border border-[#171714] bg-[#d9ff67] px-3.5 py-2 text-xs font-black sm:text-sm">
               <span className="h-2 w-2 rounded-full bg-[#ff5f35]" />
-              소개부터 판매까지, 링크 하나로
+              댓글을 고객으로 바꾸는 크리에이터 도구
             </div>
 
             <h1 className="text-[clamp(3.35rem,7.3vw,7.7rem)] font-black leading-[.88] tracking-[-0.075em]">
-              내가 하는 모든 일,
+              인스타 댓글부터,
               <span className="mt-2 block text-[#ff5f35]">링크 하나에</span>
-              <span className="mt-2 block text-[#ff5f35]">모아두세요.</span>
+              <span className="mt-2 block text-[#ff5f35]">고객 전환까지.</span>
             </h1>
 
             <p className="mt-8 max-w-xl text-base font-semibold leading-7 text-[#67635b] sm:text-lg sm:leading-8">
-              SNS, 포트폴리오, 상품, 문의 링크까지<br className="hidden sm:block" />
-              한 페이지에 필요한 만큼 담을 수 있어요.<br className="hidden sm:block" />
-              순서를 바꾸고 색만 고르면 바로 완성됩니다.
+              링크 페이지를 만들고, 인스타그램 댓글과 DM에 자동으로 답장하세요.<br className="hidden sm:block" />
+              고객 정보를 모으고 어떤 콘텐츠가 반응을 만드는지도 확인할 수 있어요.
             </p>
 
             <div className="mt-9 flex flex-col items-start gap-4 sm:flex-row sm:items-center">
@@ -814,7 +781,7 @@ const Landing = ({ authMode }: LandingProps) => {
               </button>
             </div>
 
-            <p className="mt-7 text-xs font-bold text-[#6d6960] sm:text-sm">카드 등록 없이 무료 · 모바일에서도 편하게</p>
+            <p className="mt-7 text-xs font-bold text-[#6d6960] sm:text-sm">무료로 시작 · 비즈니스 플랜은 카드 없이 7일 체험</p>
           </div>
 
           <div className="relative mx-auto w-full max-w-[570px] lg:justify-self-end">
@@ -838,7 +805,7 @@ const Landing = ({ authMode }: LandingProps) => {
                 </div>
                 <div className="space-y-2.5">
                   <div className="flex min-h-14 items-center gap-3 rounded-2xl border-2 border-[#171714] bg-[#d9ff67] px-3.5 text-sm font-black"><span className="flex h-8 w-8 items-center justify-center rounded-xl bg-white">↗</span><span className="flex-1">새로 올린 콘텐츠</span><ArrowUpRight className="h-4 w-4" /></div>
-                  <div className="flex min-h-14 items-center gap-3 rounded-2xl border-2 border-[#171714] bg-white px-3.5 text-sm font-black"><span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#f1eee6]"><ShoppingBag className="h-4 w-4" /></span><span className="flex-1">작은 온라인 숍</span><ArrowUpRight className="h-4 w-4" /></div>
+                  <div className="flex min-h-14 items-center gap-3 rounded-2xl border-2 border-[#171714] bg-white px-3.5 text-sm font-black"><span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#f1eee6]"><MessageCircle className="h-4 w-4" /></span><span className="flex-1">인스타 자동 DM</span><ArrowUpRight className="h-4 w-4" /></div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div className="rounded-2xl border-2 border-[#171714] bg-[#171714] px-3 py-4 text-center text-xs font-black text-white">↗ Instagram</div>
                     <div className="rounded-2xl border-2 border-[#171714] bg-white px-3 py-4 text-center text-xs font-black">↗ YouTube</div>
@@ -868,7 +835,7 @@ const Landing = ({ authMode }: LandingProps) => {
 
             <div className="mt-12 grid gap-5 md:grid-cols-3">
               {[
-                { number: '01', icon: Link2, title: '필요한 것 넣기', description: '링크, SNS, 상품, 일정, 문의 중 필요한 것만 골라 넣어요.' },
+                { number: '01', icon: Link2, title: '필요한 것 넣기', description: '링크, SNS, 콘텐츠, 일정, 문의 중 필요한 것만 골라 넣어요.' },
                 { number: '02', icon: Palette, title: '마음에 들게 꾸미기', description: '색과 글꼴, 배경을 바꾸고 원하는 곳에 스티커도 붙여요.' },
                 { number: '03', icon: ArrowUpRight, title: '주소 하나 공유하기', description: '완성된 링크를 SNS 프로필이나 메시지에 올리면 끝이에요.' },
               ].map(({ number, icon: Icon, title, description }) => (
@@ -892,14 +859,14 @@ const Landing = ({ authMode }: LandingProps) => {
                 <span className="text-xs font-black tracking-[.2em] text-[#ff5f35]">링크집 하나면 충분해요</span>
                 <h2 className="mt-4 text-4xl font-black leading-[1.02] tracking-[-0.055em] sm:text-6xl">링크만 모아두기엔<br />아까우니까.</h2>
               </div>
-              <p className="max-w-lg text-base font-semibold leading-7 text-[#6d6960]">나를 소개하고, 상품을 팔고, 사람들이 무엇에 관심을 보였는지 확인할 수 있어요. 필요한 기능부터 골라 쓰면 됩니다.</p>
+              <p className="max-w-lg text-base font-semibold leading-7 text-[#6d6960]">나를 소개하고, 필요한 링크를 모으고, 인스타그램에서 찾아온 사람에게 자동으로 DM을 보낼 수 있어요.</p>
             </div>
 
             <div className="mt-12 grid gap-5 md:grid-cols-2 lg:grid-cols-3">
               {[
                 { icon: Layers3, title: '필요한 블록만 골라서', description: '링크, SNS, 이미지, 일정, 지도, 공지까지 필요한 만큼 넣을 수 있어요.' },
                 { icon: Sparkles, title: '내 취향에 맞게', description: '테마, 글꼴, 버튼, 배경을 바꾸고 스티커도 자유롭게 붙일 수 있어요.' },
-                { icon: Store, title: '상품 판매와 후원도 바로', description: '따로 쇼핑몰을 만들지 않아도 상품을 팔거나 후원을 받을 수 있어요.' },
+                { icon: MailCheck, title: '인스타 자동 DM', description: '지정한 댓글이나 메시지에 맞춰 필요한 안내를 자동으로 보낼 수 있어요.' },
                 { icon: BarChart3, title: '어떤 링크가 인기 있는지', description: '방문수와 클릭수를 확인하고 사람들이 무엇에 관심 있는지 알아볼 수 있어요.' },
                 { icon: Users, title: '여러 개 만들어도 한곳에서', description: '개인용, 브랜드용, 프로젝트용 링크집을 한 계정에서 관리할 수 있어요.' },
                 { icon: MessageCircle, title: '찾아온 사람들과 이야기하기', description: '방명록과 메시지, 공지를 이용해 방문자와 소통할 수 있어요.' },
@@ -924,7 +891,7 @@ const Landing = ({ authMode }: LandingProps) => {
             <div className="mt-12 grid gap-5 lg:grid-cols-3">
               {[
                 { label: '크리에이터', title: '작업과 채널을 한 페이지에', description: '포트폴리오, 새 콘텐츠, SNS와 협업 문의를 보기 좋게 모아둘 수 있어요.', icon: Sparkles },
-                { label: '작은 브랜드', title: '브랜드 소개부터 판매까지', description: '브랜드 이야기와 상품, 구매 링크, 문의 방법을 한 번에 보여줄 수 있어요.', icon: ShoppingBag },
+                { label: '작은 브랜드', title: '브랜드 소개와 문의를 한곳에', description: '브랜드 이야기와 콘텐츠, 각종 링크, 문의 방법을 한 번에 보여줄 수 있어요.', icon: Layers3 },
                 { label: '모임과 커뮤니티', title: '공지와 참여 정보를 한곳에', description: '일정, 장소, 공지, 신청 링크를 한 페이지로 간단하게 공유할 수 있어요.', icon: Users },
               ].map(({ label, title, description, icon: Icon }) => (
                 <article key={label} className="relative min-h-[360px] overflow-hidden rounded-[34px] border-2 border-[#171714] bg-[#fffdf8] p-7 transition hover:-translate-y-1 hover:shadow-[8px_8px_0_#171714] sm:p-9">
@@ -939,15 +906,56 @@ const Landing = ({ authMode }: LandingProps) => {
           </div>
         </section>
 
+        <section id="pricing" className="scroll-mt-8 border-y-2 border-[#171714] bg-[#fffdf8] px-5 py-20 sm:px-8 sm:py-28 lg:px-12" aria-labelledby="pricing-title">
+          <div className="mx-auto max-w-[1320px]">
+            <div className="max-w-3xl">
+              <span className="inline-flex rotate-[-1deg] rounded-full border-2 border-[#171714] bg-[#ffcf4a] px-3.5 py-2 text-xs font-black">필요한 만큼 골라 쓰세요</span>
+              <h2 id="pricing-title" className="mt-6 text-4xl font-black leading-[1.02] tracking-[-0.055em] sm:text-6xl">링크는 무료로,<br />성장은 자동화로.</h2>
+              <p className="mt-5 max-w-2xl text-base font-semibold leading-7 text-[#6d6960] sm:text-lg">무료 플랜으로 링크 페이지와 첫 자동화를 경험하세요. 더 많은 댓글과 고객을 응대해야 할 때 크리에이터 플랜으로 확장할 수 있습니다.</p>
+            </div>
+
+            <div className="mt-12 grid gap-5 lg:grid-cols-3">
+              {MEMBERSHIP_PLANS.map((plan) => (
+                <article key={plan.id} className={`relative flex flex-col rounded-[30px] border-2 border-[#171714] p-6 sm:p-8 ${plan.recommended ? 'bg-[#f4f1e8] shadow-[7px_7px_0_#171714]' : 'bg-white'}`}>
+                  {plan.recommended && <span className="absolute right-5 top-5 rounded-full border-2 border-[#171714] bg-[#d9ff67] px-3 py-1 text-[10px] font-black">추천</span>}
+                  <p className="text-xs font-black uppercase tracking-[.18em] text-[#8a857b]">{plan.name}</p>
+                  <h3 className="mt-2 text-2xl font-black">{plan.nameKo}</h3>
+                  <p className="mt-3 min-h-12 text-sm font-semibold leading-6 text-[#6d6960]">{plan.descriptionKo}</p>
+                  <div className="mt-6 flex items-end gap-1">
+                    <strong className="text-4xl font-black tracking-tight">{plan.monthlyPrice.toLocaleString()}</strong>
+                    <span className="pb-1 text-sm font-bold text-[#6d6960]">원{plan.monthlyPrice > 0 ? ' / 월' : ''}</span>
+                  </div>
+                  <p className="mt-3 rounded-2xl bg-[#f4f1e8] px-4 py-3 text-xs font-black leading-5">
+                    {plan.monthlyPrice === 0
+                      ? '카드 등록 없이 무료'
+                      : `월간: 매월 자동결제 · 연간: ${membershipCheckoutAmount(plan, 'annual').toLocaleString()}원 매년 자동결제`}
+                  </p>
+                  <ul className="mt-6 flex-1 space-y-3">
+                    {plan.featuresKo.slice(0, 5).map((feature) => <li key={feature} className="flex items-start gap-2 text-sm font-bold leading-6 text-[#4f4b44]"><Check className="mt-1 h-4 w-4 shrink-0 text-[#ff5f35]" aria-hidden="true" />{feature}</li>)}
+                  </ul>
+                  <button type="button" onClick={handlePrimaryAction} className="mt-7 w-full cursor-pointer rounded-full border-2 border-[#171714] bg-[#171714] px-5 py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 hover:shadow-[4px_4px_0_#ff5f35]">
+                    {plan.id === 'basic' ? '무료로 시작하기' : `${plan.nameKo} 선택하기`}
+                  </button>
+                </article>
+              ))}
+            </div>
+
+            <div className="mt-8 rounded-[24px] border-2 border-[#171714] bg-[#d9ff67] p-5 text-sm font-bold leading-7 sm:p-6">
+              <p><strong>월간 플랜</strong>은 최초 카드 등록 및 결제 후 매월 같은 날짜에 자동 결제됩니다. 언제든 해지할 수 있으며, 해지하면 현재 이용기간 종료 후 Basic으로 전환되고 다음 결제일부터 청구되지 않습니다.</p>
+              <p className="mt-2"><strong>연간 플랜</strong>은 월 요금 10개월분이 최초 결제되고 이후 매년 같은 결제일에 자동 갱신됩니다. 다음 결제 전까지 플랜 관리에서 해지를 신청할 수 있으며 자세한 기준은 <a href="/refund-policy" className="underline underline-offset-4">환불·취소 정책</a>에서 확인해 주세요.</p>
+            </div>
+          </div>
+        </section>
+
         <section className="border-y-2 border-[#171714] bg-[#171714] px-5 py-16 text-white sm:px-8 sm:py-24 lg:px-12">
           <div className="mx-auto flex max-w-[1320px] flex-col items-start justify-between gap-8 lg:flex-row lg:items-center">
             <div>
-              <span className="text-xs font-black tracking-[.18em] text-[#d9ff67]">지금은 비공개 베타 기간이에요</span>
-              <h2 className="mt-4 text-4xl font-black leading-[1.02] tracking-[-0.055em] sm:text-6xl">초대코드가 있다면<br />지금 만들어보세요.</h2>
-              <p className="mt-5 font-bold text-white/60">카드 등록 없이 무료로 이용할 수 있어요. 직접 만들고 꾸미면서 LinkZip을 둘러보세요.</p>
+              <span className="text-xs font-black tracking-[.18em] text-[#d9ff67]">누구나 바로 시작할 수 있어요</span>
+              <h2 className="mt-4 text-4xl font-black leading-[1.02] tracking-[-0.055em] sm:text-6xl">무료로 내 링크집을<br />지금 만들어보세요.</h2>
+              <p className="mt-5 font-bold text-white/60">베이직 플랜은 카드 등록 없이 무료로 이용할 수 있어요. 직접 만들고 꾸미면서 LinkZip을 둘러보세요.</p>
             </div>
             <button type="button" onClick={handlePrimaryAction} className="group inline-flex shrink-0 cursor-pointer items-center gap-3 rounded-full border-2 border-[#d9ff67] bg-[#d9ff67] px-7 py-4 text-base font-black text-[#171714] transition hover:-translate-y-1 hover:bg-white">
-              {user ? <LayoutDashboard className="h-5 w-5" /> : <KeyRound className="h-5 w-5" />}
+              {user ? <LayoutDashboard className="h-5 w-5" /> : <Sparkles className="h-5 w-5" />}
               {user ? '내 링크집 관리하기' : '내 링크집 만들기'}
               <ArrowRight className="h-5 w-5 transition-transform group-hover:translate-x-1" />
             </button>
@@ -962,10 +970,10 @@ const Landing = ({ authMode }: LandingProps) => {
             </div>
             <div className="divide-y-2 divide-[#171714] border-y-2 border-[#171714]">
               {[
-                ['LinkZip은 뭐 하는 서비스인가요?', 'SNS, 포트폴리오, 상품, 문의처럼 보여주고 싶은 내용을 주소 하나에 모아주는 서비스예요.'],
+                ['LinkZip은 뭐 하는 서비스인가요?', 'SNS, 포트폴리오, 콘텐츠, 문의처럼 보여주고 싶은 내용을 주소 하나에 모아주는 서비스예요.'],
                 ['정말 무료로 시작할 수 있나요?', '네. 카드 등록 없이 베이직 플랜으로 시작할 수 있어요. 더 많은 기능이 필요할 때 유료 플랜을 선택하면 됩니다.'],
                 ['휴대폰으로도 만들 수 있나요?', '네. 휴대폰과 태블릿에서도 블록을 넣고 순서를 바꾸거나 디자인을 고칠 수 있어요.'],
-                ['지금 아무나 가입할 수 있나요?', '아직은 비공개 베타 기간이라 초대코드를 받은 분만 가입할 수 있어요. 이미 가입했다면 바로 로그인하면 됩니다.'],
+                ['지금 아무나 가입할 수 있나요?', '네. 초대코드 없이 누구나 회원가입하고 베이직 플랜으로 무료 시작할 수 있어요.'],
               ].map(([question, answer]) => (
                 <details key={question} className="group py-5">
                   <summary className="flex cursor-pointer list-none items-center justify-between gap-4 text-base font-black sm:text-lg">
@@ -980,54 +988,6 @@ const Landing = ({ authMode }: LandingProps) => {
       </main>
 
       <BusinessFooter />
-
-      {isInviteOpen && !user?.uid && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#171714]/65 p-4 backdrop-blur-sm" onClick={closeInvite}>
-          <section ref={inviteDialogRef} role="dialog" aria-modal="true" aria-labelledby="invite-title" tabIndex={-1} className="relative max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto rounded-[28px] border-2 border-[#171714] bg-[#fffdf8] p-7 text-left shadow-[8px_8px_0_#171714]" onClick={(event) => event.stopPropagation()}>
-            <button type="button" onClick={closeInvite} disabled={isJoining} className="absolute right-4 top-4 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-gray-500 transition hover:bg-black/5 hover:text-black disabled:cursor-not-allowed" aria-label="팝업 닫기"><X className="h-4 w-4" /></button>
-            <span className="mb-5 flex h-14 w-14 rotate-[-4deg] items-center justify-center rounded-2xl border-2 border-[#171714] bg-[#d9ff67]"><KeyRound className="h-7 w-7" /></span>
-            <h2 id="invite-title" className="text-xl font-black">비공개 베타 참여</h2>
-            <p className="mt-2 text-sm font-medium leading-relaxed text-gray-500">초대받은 분만 새 계정을 만들 수 있어요. 전달받은 초대코드를 입력해주세요.</p>
-            <label className="mt-6 block text-xs font-black text-gray-700">초대코드
-              <input value={inviteCode} onChange={(event) => setInviteCode(event.target.value.toUpperCase())} onKeyDown={(event) => { if (event.key === 'Enter') void (showEmailSignup ? handleEmailSignup() : handleInviteSignup('google')); }} autoComplete="off" placeholder="LZ-XXXXX-XXXXX" className="mt-2 w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-black uppercase tracking-wider outline-none transition focus:shadow-[3px_3px_0_#ff5f35]" />
-            </label>
-            {inviteError && <p role="alert" aria-live="assertive" className="mt-3 rounded-xl bg-red-50 px-3 py-2 text-xs font-bold leading-relaxed text-red-600">{inviteError}</p>}
-            {emailSignupMessage && <p role="status" aria-live="polite" className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-bold leading-relaxed text-emerald-700">{emailSignupMessage}</p>}
-            {showEmailSignup ? (
-              <div className="mt-5 grid gap-3">
-                <label htmlFor="linkzip-modal-signup-email" className="text-xs font-black text-gray-700">이메일</label>
-                <input id="linkzip-modal-signup-email" type="email" value={signupEmail} onChange={(event) => setSignupEmail(event.target.value)} autoComplete="email" placeholder="name@example.com" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
-                <label htmlFor="linkzip-modal-signup-password" className="text-xs font-black text-gray-700">비밀번호 <span className="font-semibold text-gray-500">(8자 이상)</span></label>
-                <input id="linkzip-modal-signup-password" type="password" value={signupPassword} onChange={(event) => setSignupPassword(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') void handleEmailSignup(); }} autoComplete="new-password" placeholder="8자 이상 입력" className="w-full rounded-2xl border-2 border-[#171714] bg-white px-4 py-3.5 text-base font-bold outline-none focus:shadow-[3px_3px_0_#ff5f35]" />
-                <label className="flex cursor-pointer items-start gap-2 text-xs font-bold leading-5 text-gray-600">
-                  <input type="checkbox" checked={signupConsent} onChange={(event) => setSignupConsent(event.target.checked)} className="mt-0.5 h-4 w-4 accent-[#171714]" />
-                  <span><a href="/terms" target="_blank" rel="noreferrer" className="underline">이용약관</a>과 <a href="/privacy" target="_blank" rel="noreferrer" className="underline">개인정보처리방침</a>에 동의합니다. (필수)</span>
-                </label>
-                <button type="button" onClick={() => void handleEmailSignup()} disabled={isJoining} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white disabled:cursor-wait disabled:opacity-55">{emailAuthBusy && <Loader2 className="h-4 w-4 animate-spin" />} 이메일로 가입하기</button>
-              <div className="mt-1 flex items-center gap-3">
-                <span className="h-px flex-1 bg-gray-200" />
-                <span className="text-xs font-black text-gray-500">SNS로 가입</span>
-                <span className="h-px flex-1 bg-gray-200" />
-              </div>
-              <div className="flex justify-center gap-5">
-                <button type="button" onClick={() => void handleInviteSignup('naver')} disabled={isJoining || emailAuthBusy} aria-label="네이버로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171713] bg-[#03C75A] text-2xl text-white disabled:cursor-wait disabled:opacity-60"><SiNaver /></button>
-                <button type="button" onClick={() => void handleInviteSignup('kakao')} disabled={isJoining || emailAuthBusy} aria-label="카카오로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171713] bg-[#FEE500] text-xl text-[#171713] disabled:cursor-wait disabled:opacity-60"><SiKakao /></button>
-                <button type="button" onClick={() => void handleInviteSignup('google')} disabled={isJoining || emailAuthBusy} aria-label="구글로 가입" className="flex h-14 w-14 cursor-pointer items-center justify-center rounded-full border-2 border-[#171713] bg-white text-2xl text-[#171713] disabled:cursor-wait disabled:opacity-60"><FaGoogle /></button>
-              </div>
-              <div className="mt-1 flex items-center justify-center gap-2 border-t border-gray-200 pt-4 text-sm">
-                <span className="font-bold text-gray-500">이미 계정이 있나요?</span>
-                <button type="button" onClick={() => navigate('/login')} className="cursor-pointer font-black text-[#171713] underline underline-offset-4">로그인</button>
-              </div>
-              </div>
-            ) : <div className="mt-5 grid gap-2.5">
-              <button type="button" onClick={() => void handleInviteSignup('naver')} disabled={isJoining} aria-busy={joiningProvider === 'naver'} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl border-2 border-[#171714] bg-[#03c75a] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-55">{joiningProvider === 'naver' ? <Loader2 className="h-4 w-4 animate-spin" /> : <SiNaver className="h-4 w-4" />} {joiningProvider === 'naver' ? '네이버 연결 중' : '네이버로 계속하기'}</button>
-              <button type="button" onClick={() => void handleInviteSignup('kakao')} disabled={isJoining} aria-busy={joiningProvider === 'kakao'} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl border-2 border-[#171714] bg-[#fee500] py-3.5 text-sm font-black text-[#171714] transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-55">{joiningProvider === 'kakao' ? <Loader2 className="h-4 w-4 animate-spin" /> : <SiKakao className="h-4 w-4" />} {joiningProvider === 'kakao' ? '카카오 연결 중' : '카카오로 계속하기'}</button>
-              <button type="button" onClick={() => void handleInviteSignup('google')} disabled={isJoining} aria-busy={joiningProvider === 'google'} className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-[#171714] py-3.5 text-sm font-black text-white transition hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-55">{joiningProvider === 'google' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FaGoogle className="h-4 w-4" />} {joiningProvider === 'google' ? 'Google 연결 중' : 'Google로 가입'}</button>
-              <button type="button" onClick={() => { setShowEmailSignup(false); setIsInviteOpen(false); navigate('/signup'); }} disabled={isJoining} className="w-full cursor-pointer rounded-2xl border-2 border-[#171714] bg-white py-3.5 text-sm font-black transition hover:-translate-y-0.5">이메일로 가입</button>
-            </div>}
-          </section>
-        </div>
-      )}
 
       {isLoginOpen && !user?.uid && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#171714]/65 p-4 backdrop-blur-sm" onClick={closeLogin}>

@@ -7,6 +7,7 @@ interface CustomerInfoVisitorCardProps {
   block: CustomLink;
   config: CustomerInfoConfig;
   ownerUid?: string;
+  targetUsername: string;
   style?: React.CSSProperties;
   themeActionColor?: string;
   themeActionTextColor?: string;
@@ -17,6 +18,7 @@ export const CustomerInfoVisitorCard: React.FC<CustomerInfoVisitorCardProps> = (
   block,
   config,
   ownerUid,
+  targetUsername,
   style,
   themeActionColor,
   themeActionTextColor,
@@ -47,7 +49,7 @@ export const CustomerInfoVisitorCard: React.FC<CustomerInfoVisitorCardProps> = (
     try {
       setSubmitting(true);
       if (ownerUid) {
-        await submitCustomerData(ownerUid, {
+        await submitCustomerData(ownerUid, targetUsername, {
           blockId: block.id,
           email,
           phone,

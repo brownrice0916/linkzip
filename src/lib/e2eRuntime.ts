@@ -182,3 +182,23 @@ export const createE2EOrder = (order: { productName: string; amount: number }) =
     depositorName: 'E2E 구매자', expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
   },
 });
+
+export const getE2ESalesOrders = (uid: string) => {
+  const account = readAccount();
+  return account?.uid === uid && Array.isArray(account.data.salesOrders) ? account.data.salesOrders : [];
+};
+
+export const updateE2ESalesOrder = async (uid: string, orderId: string, updates: Record<string, unknown>) => {
+  const account = readAccount();
+  if (!account || account.uid !== uid) throw new Error('E2E account not found');
+  const orders = Array.isArray(account.data.salesOrders) ? account.data.salesOrders : [];
+  const index = orders.findIndex((order: { id?: string }) => order.id === orderId);
+  if (index < 0) throw new Error('주문을 찾을 수 없습니다.');
+  const delay = Number(sessionStorage.getItem('linkzip:e2e:order-delay') || '0');
+  if (delay > 0) await new Promise((resolve) => window.setTimeout(resolve, delay));
+  const simulatedError = sessionStorage.getItem('linkzip:e2e:order-error');
+  if (simulatedError) throw new Error(simulatedError);
+  account.data.salesOrders = orders.map((order: Record<string, unknown>, orderIndex: number) => orderIndex === index ? { ...order, ...updates } : order);
+  writeAccount(account);
+  return account.data.salesOrders[index];
+};

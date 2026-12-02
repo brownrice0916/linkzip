@@ -93,7 +93,7 @@ const StoreSalesDashboard = () => {
       return;
     }
     let active = true;
-    const refresh = () => void listBankTransferOrders().then((next) => {
+    const refresh = () => void listBankTransferOrders(false, profile.username).then((next) => {
       if (active) setBankOrders(next);
     }).catch((error) => console.error('Error fetching bank transfer orders:', error));
     refresh();
@@ -163,7 +163,7 @@ const StoreSalesDashboard = () => {
     }
   };
 
-  const refreshBankOrders = async () => setBankOrders(await listBankTransferOrders());
+  const refreshBankOrders = async () => setBankOrders(await listBankTransferOrders(false, profile.username));
 
   const changePaymentStatus = async (order: SalesOrder, status: SalesOrder['status']) => {
     if (!user?.uid) return;
@@ -303,7 +303,7 @@ const StoreSalesDashboard = () => {
                 <div className="mt-3 grid gap-1 text-[11px] font-semibold text-black/55 sm:grid-cols-2"><p>{order.buyerName || '이름 없음'} · {order.buyerContact}</p><p className="break-all sm:text-right">{order.buyerEmail || '이메일 없음'}</p></div>
                 {order.shippingAddress && <div className="mt-3 rounded-xl bg-gray-50 px-3 py-2.5 text-[10px] font-semibold leading-5 text-black/55"><p>{order.shippingAddress}</p>{order.trackingNumber && <p className="mt-1 font-black text-blue-700">{order.carrier} · {order.trackingNumber}</p>}</div>}
                 <div className="mt-3 flex flex-wrap justify-end gap-2">
-                  {order.status === 'pending' && <><button type="button" onClick={() => void changePaymentStatus(order, 'paid')} className="cursor-pointer rounded-xl bg-black px-3 py-2 text-[10px] font-black text-white">입금 확인</button><button type="button" onClick={() => void changePaymentStatus(order, 'cancelled')} className="cursor-pointer rounded-xl border border-black/10 px-3 py-2 text-[10px] font-black text-black/50">주문 취소</button></>}
+                  {order.status === 'pending' && <>{order.paymentProvider === 'bank_transfer' && <button type="button" onClick={() => void changePaymentStatus(order, 'paid')} className="cursor-pointer rounded-xl bg-black px-3 py-2 text-[10px] font-black text-white">입금 확인</button>}<button type="button" onClick={() => void changePaymentStatus(order, 'cancelled')} className="cursor-pointer rounded-xl border border-black/10 px-3 py-2 text-[10px] font-black text-black/50">주문 취소</button></>}
                   {order.status === 'paid' && order.paymentProvider === 'toss' && <button type="button" onClick={() => void refundOrder(order)} className="cursor-pointer rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[10px] font-black text-red-700">{order.refundedAmount ? '추가 환불' : '환불'}</button>}
                   {order.status === 'paid' && order.salesType === 'product' && (order.fulfillmentStatus === 'preparing' || order.fulfillmentStatus === 'payment_pending') && <button type="button" onClick={() => void updateShipping(order, 'shipping')} className="flex cursor-pointer items-center gap-1 rounded-xl bg-blue-600 px-3 py-2 text-[10px] font-black text-white"><Truck className="h-3.5 w-3.5" />배송 시작</button>}
                   {order.status === 'paid' && order.salesType === 'product' && order.fulfillmentStatus === 'shipping' && <><button type="button" onClick={() => void updateShipping(order, 'shipping')} className="flex cursor-pointer items-center gap-1 rounded-xl bg-blue-600 px-3 py-2 text-[10px] font-black text-white"><Truck className="h-3.5 w-3.5" />송장 수정</button><button type="button" onClick={() => void updateShipping(order, 'delivered')} className="cursor-pointer rounded-xl border border-black/10 px-3 py-2 text-[10px] font-black">배송 완료</button></>}

@@ -46,10 +46,6 @@ export const db = initializeFirestore(app, { ignoreUndefinedProperties: true });
 export const storage = getStorage(app);
 
 export const googleProvider = new GoogleAuthProvider();
-// Force Google to always show account selector modal instead of auto-logging in with cached session
-googleProvider.setCustomParameters({
-  prompt: 'select_account'
-});
 
 export const GOOGLE_REDIRECT_PENDING_KEY = 'linkzip_google_redirect_pending';
 export const EMAIL_SIGNUP_PENDING_KEY = 'linkzip_email_signup_pending';
@@ -76,7 +72,10 @@ export const signInWithGoogle = async (): Promise<User | null> => {
     return result.user;
   } catch (error) {
     sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
-    console.error("Error signing in with Google", error);
+    const code = (error as { code?: string })?.code;
+    if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+      console.error("Error signing in with Google", error);
+    }
     throw error;
   }
 };
